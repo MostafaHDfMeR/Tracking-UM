@@ -1,0 +1,14 @@
+numpy<2
+pandas<2.3
+pyarrow
+openpyxl
+pyspark==3.5.1
+delta-spark==3.1.0
+h3==3.7.7
+geopandas
+shapely
+kafka-python
+great-expectations
+mlflow==2.12.1
+python-dotenv
+ipykernel
