@@ -8,3 +8,7 @@ __pycache__/
 metastore_db/
 derby.log
 spark-warehouse/
+docker/connect/plugins/*
+!docker/connect/plugins/.gitkeep
+docker/connect/plugins/*
+!docker/connect/plugins/.gitkeep
