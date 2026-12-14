@@ -12,3 +12,4 @@ docker/connect/plugins/*
 !docker/connect/plugins/.gitkeep
 docker/connect/plugins/*
 !docker/connect/plugins/.gitkeep
+*:Zone.Identifier
