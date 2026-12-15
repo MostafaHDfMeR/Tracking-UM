@@ -2,13 +2,13 @@
 
 Plateforme d'anticipation de la mobilité urbaine à Casablanca. Projet du cours Processus Décisionnel Big Data, trinôme, 4 semaines.
 
-Ce fichier est notre référence unique : contexte, architecture, outils, données, installation, organisation du travail. Quelqu'un qui part de zéro doit pouvoir monter tout l'environnement en le suivant dans l'ordre, sans perdre des heures sur des bugs réseau ou des images obsolètes. Quand une commande échoue, on corrige ce fichier dans le même commit pour éviter que le suivant ne refasse la même erreur.
+Ce fichier est notre référence unique : contexte, architecture, données, installation, ingestion, tests et organisation. En le suivant dans l'ordre, on doit pouvoir partir d'un clone neuf et arriver à son bloc sans retomber sur les bugs qu'on a déjà réglés. Quand une commande échoue, on corrige ce fichier dans le même commit pour que le suivant ne refasse pas la même erreur.
 
-Convention pour les commandes : chaque bloc précise où il se lance. Il y a deux terminaux différents et les mélanger est l'erreur la plus fréquente.
+Il y a deux terminaux, et les mélanger est l'erreur la plus fréquente.
 
 |Terminal|Reconnaissable à|Sert à|
 |-|-|-|
-|PowerShell (Windows)|`PS C:\...>`|Configurer WSL lui-même (`wsl ...`, `.wslconfig`)|
+|PowerShell (Windows)|`PS C:\...>`|`wsl ...`, `.wslconfig`, `nslookup`|
 |Ubuntu (WSL2)|`user@PC:~$`|Tout le reste : `git`, `python`, `docker`, `spark`|
 
 ## Sommaire
@@ -29,14 +29,17 @@ Convention pour les commandes : chaque bloc précise où il se lance. Il y a deu
 
 ## 0. À lire avant de commencer
 
-Six points techniques s'écartent des documents initiaux du cours. À connaître avant de commencer :
+Quelques points ne collent pas avec les documents du cours, ou changent la façon de démarrer.
 
-1. **Granularité du dataset Mendeley :** D'après sa fiche, il contient 440 trajectoires dont les temps de trajet viennent de l'API Waze, relevés chaque heure pendant une semaine (indice TTI), plus des variables par commune (22 communes). Ça représente environ 74 000 lignes, pas de pas de 15 minutes et pas de traces GPS brutes. Le pas de temps devient donc un paramètre (`WINDOW_MINUTES`, fixé à 60 par défaut) et l'écart avec la fiche de validation (15 minutes) est documenté et justifié dans le rapport. Détails en section 4.2.
-2. **MinIO construit depuis les sources :** L'image Docker officielle `minio/minio` n'est plus publiée sur Docker Hub (`pull access denied`). On ne fait donc plus `docker pull minio/minio` : on compile l'image `tum-minio:local` directement depuis notre `docker/minio/Dockerfile` (section 5.6).
-3. **Couche de service PostgreSQL :** Superset et Grafana ne savent pas lire du Delta Lake directement sur MinIO. On ajoute un conteneur Postgres où Spark écrit le Gold agrégé (section 2.4).
-4. **Spark en mode local :** Spark tourne dans notre environnement virtuel Python (`.venv`), pas en cluster Docker. C'est un compromis RAM indispensable pour faire tenir Kafka, MinIO et Spark sur une machine de 8 à 16 Go. Le code reste portable vers un cluster en changeant simplement `SPARK_MASTER`.
-5. **Bbox élargie à l'est :** trois points Mendeley (Echchallalate) sont à l'est de `-7.45`. La limite orientale passe à `-7.38` (`CASA_BBOX`), pour le filtre OSM comme pour les contrôles qualité.
-6. **Fichier Mendeley à corriger :** en-têtes sur plusieurs lignes, unités mélangées et aucune date calendaire. On le lit avec notre propre parseur (section 4.2).
+1. Le jeu Mendeley est horaire. La fiche de validation parle de fenêtres de 15 minutes, on travaille en 60 (`WINDOW_MINUTES=60`) et on l'explique dans le rapport.
+2. L'image `minio/minio` n'est plus publiée sur Docker Hub. On compile `tum-minio:local` depuis `docker/minio/Dockerfile` (5.6).
+3. Superset et Grafana ne lisent pas Delta sur MinIO. Spark écrira le Gold agrégé dans Postgres (2.4).
+4. Spark tourne en local dans le `.venv`, pas en cluster Docker, pour tenir en RAM.
+5. La limite orientale de la bbox est `-7.38` et non `-7.45` : trois points GPS valides d'Echchallalate tombent entre les deux.
+6. Le classeur Mendeley ne se lit pas avec un simple `pd.read_excel`, ses unités sont mélangées et il n'a aucune date (4.2).
+7. Le code d'ingestion est sur la branche `ingestion`. Tant qu'elle n'est pas fusionnée, `main` ne contient que le set-up (5.3). Les données filtrées sont dans la release `data-v1` (4.3).
+
+Où on en est : le test Spark vers MinIO, l'audit des données et le filtrage OSM passent sur machine. Le chargement Bronze complet, le test d'intégration et le connecteur S3 restent à confirmer. Mettez cette ligne à jour quand c'est fait.
 
 ---
 
@@ -44,31 +47,30 @@ Six points techniques s'écartent des documents initiaux du cours. À connaître
 
 ### 1.1 Problème
 
-À Casablanca, la charge de trafic varie fortement selon les créneaux horaires, les jours ouvrés et les secteurs : Maârif, Anfa, Aïn Sebaâ, Sidi Bernoussi, abords des gares ONCF et des stations Casa Tramway. Quand l'offre de transport est mal répartie, certains axes saturent pendant que d'autres zones restent sous-utilisées.
+À Casablanca, le trafic varie fortement selon l'heure, le jour et le secteur : Maârif, Anfa, Aïn Sebaâ, Sidi Bernoussi, abords des gares ONCF et des stations Casa Tramway. Quand l'offre de transport est mal répartie, certains axes saturent pendant que d'autres zones restent sous-utilisées.
 
-Le projet construit une plateforme décisionnelle qui anticipe la congestion et la demande de mobilité par cellule hexagonale Uber H3 et par fenêtre de temps, en croisant deux sources :
+Le projet construit une plateforme décisionnelle qui anticipe la congestion et la demande de mobilité par hexagone Uber H3 et par fenêtre de temps. Elle croise deux sources :
 
-* un référentiel routier statique (batch) : OpenStreetMap Maroc via Geofabrik, filtré sur la bounding box de Casablanca ;
-* des mesures de trafic (historique batch et flux temps réel) : le jeu Mendeley *"Dataset for traffic analysis in Casablanca, Morocco"*, rejoué en continu dans Kafka pour simuler des capteurs.
+* un référentiel routier statique (batch) : OpenStreetMap Maroc via Geofabrik, filtré sur Casablanca ;
+* des mesures de trafic (historique batch et flux temps réel) : le jeu Mendeley *"Dataset for traffic analysis in Casablanca, Morocco"*, rejoué dans Kafka pour simuler des capteurs.
 
 ### 1.2 Question prédictive et KPIs
 
-**Question :** Quel sera l'indice de congestion et le volume de demande dans chaque hexagone H3 de Casablanca sur les prochaines fenêtres de temps ?
+Quel sera l'indice de congestion et le volume de demande dans chaque hexagone H3 de Casablanca sur les prochaines fenêtres de temps ?
 
-**KPIs suivis :**
+KPIs suivis :
 
-* indice moyen de temps de trajet (TTI) par quartier (commune) ;
+* indice moyen de temps de trajet (TTI) par commune ;
 * taux de saturation par hexagone H3 ;
 * top 10 des zones critiques en temps réel ;
-* performance du modèle prédictif : RMSE et R².
+* performance du modèle : RMSE et R².
 
 ### 1.3 RGPD et anonymisation spatiale
 
-* Aucune donnée nominative et aucun identifiant de véhicule, d'appareil ou de trace n'est conservé. Si une colonne de ce type apparaît dans une source, elle est supprimée dès l'entrée dans Silver.
-* Les positions sont agrégées dans des cellules Uber H3 de résolution 8 (environ 0,74 km²) ou 9 (environ 0,1 km²) et par fenêtre de temps dès Silver, rendant impossible toute reconstitution d'un déplacement individuel.
-* Résolution par défaut : `8` (`H3_RESOLUTION`). On ne passe à `9` que si la densité spatiale des données le justifie.
-* Accès MinIO cloisonné par comptes de service : lecture/écriture pour Spark et Airflow, lecture seule sur `gold` pour Superset et Grafana.
-* Note pour le rapport : les données Mendeley sont déjà des temps de trajet par trajectoire. On applique strictement ces règles d'anonymisation car le flux Kafka simule des remontées capteurs temps réel et l'architecture doit être *Privacy-by-Design*.
+* On ne conserve aucune donnée nominative ni aucun identifiant de véhicule, d'appareil ou de trace. Si une colonne de ce type arrive d'une source, elle saute à l'entrée de Silver.
+* Les positions sont agrégées en cellules H3 de résolution 8 (environ 0,74 km²) et par fenêtre de temps dès Silver. On ne passe en résolution 9 que si la densité des données le justifie (`H3_RESOLUTION`).
+* Comptes de service MinIO prévus : lecture/écriture pour Spark et Airflow, lecture seule sur `gold` pour Superset et Grafana.
+* Les 110 points GPS de Mendeley sont des points artificiels, et `origin_point` / `dest_point` ne sont que leurs numéros. On applique quand même les règles, parce que Kafka simule des capteurs réels et que l'architecture doit rester *Privacy-by-Design*.
 
 ---
 
@@ -76,61 +78,58 @@ Le projet construit une plateforme décisionnelle qui anticipe la congestion et 
 
 ### 2.1 Pourquoi Lambda, et ses limites
 
-Notre besoin impose deux contraintes :
-* **Branche Batch :** entraîner le modèle ML et réaliser la jointure géométrique avec le réseau routier OSM sur un historique consolidé.
-* **Branche Speed :** ingérer à faible latence les événements depuis Kafka pour détecter les montées en charge et alerter en temps réel.
+On a deux besoins :
 
-Les deux branches convergent dans la couche Gold.
+* une branche batch, pour entraîner le modèle et croiser le trafic avec le réseau OSM sur un historique consolidé ;
+* une branche speed, pour lire Kafka avec peu de latence et repérer les montées en charge.
 
-**Limites identifiées (à discuter dans le rapport) :**
-* double logique de traitement à maintenir (Spark Batch et Spark Structured Streaming) ;
-* empreinte mémoire importante en local sous Docker Compose.
-
-**Solution retenue :** Factoriser tout le nettoyage et le calcul d'index spatial H3 dans un module Python partagé (`spark_jobs/common/`), importé aussi bien par les jobs batch que streaming.
+Les deux se rejoignent dans Gold. Les limites, à discuter dans le rapport : deux logiques de traitement à maintenir et beaucoup de mémoire en local. Pour ne pas écrire le nettoyage deux fois, les règles communes vivent dans `spark_jobs/common/`.
 
 ### 2.2 Vue d'ensemble
 
 ```
-Sources                Ingestion                 Lakehouse Delta (MinIO)                    Restitution
-OSM Geofabrik ---+
-                 +-(batch)--------------------> Bronze --> Silver --> Gold --> Postgres --> Superset (cartes H3)
-Mendeley xlsx ---+                                ^        GE + H3    cube +   (service)    Grafana (temps réel)
-                                                  |                  features
-Rejeu Kafka --> Kafka --> Connect (JSON brut) ----+                     |
-                  |                                                      +--> GBTRegressor --> MLflow
-                  +--> Spark Structured Streaming ------------------> gold_speed
+OSM Geofabrik ---(filter_osm)-------+
+                                    +--> load_bronze ----> Bronze --> Silver --> Gold --> Postgres --> Superset / Grafana
+Mendeley xlsx ---(convert_mendeley)-+                        ^       GE + H3   |
+                                                             |                 +--> GBTRegressor --> MLflow
+Mendeley xlsx ---(producer)--> Kafka --+--> Spark Streaming--+
+                                       +--> Kafka Connect ---> Bronze (archive JSON)
 
 Airflow orchestre : contrôles qualité, jobs Spark, réentraînement
 ```
 
 ### 2.3 Les trois couches (Architecture Médaillon)
 
-* **Bronze (`s3a://bronze/`) :** Données brutes au format Delta, sans altération métier, enrichies de deux colonnes techniques : `ingestion_timestamp` et `source_system`. Contient les couches OSM filtrées, le Mendeley converti et les messages Kafka bruts.
-* **Silver (`s3a://silver/`) :** Validation bloquante via Great Expectations avant écriture. Nettoyage, déduplication, typage strict, suppression de tout identifiant, calcul de `h3_index` (résolution 8) et jointure avec les attributs routiers OSM (longueur de voirie par type, arrêts de transport).
-* **Gold (`s3a://gold/`) :** Grille spatio-temporelle fixe `(h3_index, window_start)`. Deux tables distinctes (`gold_batch` et `gold_speed`) unifiées par une vue SQL `gold_cube`, plus une table de features pour le ML. Séparer `gold_batch` et `gold_speed` évite les conflits d'écriture concurrente Delta sur S3/MinIO.
+* Bronze (`s3a://bronze/`) : données brutes, avec `ingestion_timestamp` et `source_system`. Tables Delta `mendeley/*`, `osm/*` et `kafka/traffic_events`, plus l'archive JSON `kafka_raw_json/` de Connect.
+* Silver (`s3a://silver/`) : validation bloquante Great Expectations, nettoyage, conversion des unités, déduplication, typage, suppression des identifiants, `h3_index` et `window_start`.
+* Gold (`s3a://gold/`) : grille `(h3_index, window_start)`. `gold_batch` et `gold_speed` sont séparées pour éviter les écritures Delta concurrentes, réunies par la vue `gold_cube`, avec une table de features pour le ML.
 
 ### 2.4 Couche de service (Postgres)
 
-Superset et Grafana n'ayant pas de connecteur natif Delta Lake, Spark exporte en JDBC les tables agrégées Gold vers PostgreSQL (`gold_cube_serving`, `top_zones`, métriques temps réel). Le même conteneur Postgres héberge aussi la base de métadonnées d'Airflow.
+Spark exportera en JDBC les tables Gold vers PostgreSQL (`gold_cube_serving`, `top_zones`, métriques temps réel). Le même conteneur héberge les métadonnées d'Airflow.
 
-Pour les cartes thermiques sous Superset, on stocke le polygone GeoJSON de chaque hexagone (`h3.h3_to_geo_boundary(h, geo_json=True)`) afin de l'afficher avec la couche deck.gl Polygon (fond de carte via `MAPBOX_API_KEY`).
+Pour les cartes Superset, on stocke le polygone GeoJSON de chaque hexagone (`h3.h3_to_geo_boundary(h, geo_json=True)`) et on l'affiche avec la couche deck.gl Polygon (fond de carte via `MAPBOX_API_KEY`).
 
 ### 2.5 Modèle prédictif
 
-* **Algorithme :** `GBTRegressor` (Spark MLlib), suivi sous MLflow (hyperparamètres, RMSE, R², artefacts).
-* **Cible :** indice de congestion (TTI) à $t+1$ par hexagone H3.
-* **Features :** heure, jour de la semaine, indicateur week-end, lags temporels, moyenne glissante, densité routière OSM, nombre d'arrêts de transport, commune.
-* **Validation :** découpage strictement temporel (ex. lundi–samedi en train, dimanche en test), jamais aléatoire.
+* `GBTRegressor` (Spark MLlib), suivi sous MLflow (hyperparamètres, RMSE, R², artefacts).
+* Cible : TTI à $t+1$ par hexagone H3.
+* Features : heure, jour, week-end, lags, moyenne glissante, densité routière OSM, nombre d'arrêts, commune.
+* Découpage strictement temporel (lundi à samedi en train, dimanche en test), jamais aléatoire.
+
+À savoir avant d'entraîner : reprendre simplement la valeur de l'heure précédente donne déjà R² 0,83 (RMSE 0,24) sur le dimanche. Le GBT doit faire mieux que ça. La trajectoire explique 77 % de la variance du TTI, l'heure seulement 2 %. Ces chiffres sont mesurés par trajectoire, ils bougeront après l'agrégation H3.
+
+Le TTI vaut environ 2,3 même la nuit, donc `tti > 1` ne veut pas dire « saturé ». Pour le taux de saturation, comparer à la valeur habituelle du trajet ou de l'hexagone.
 
 ### 2.6 Qualité (Great Expectations)
 
-Validation déclarative à l'entrée de Silver : schéma, non-nullité des colonnes clés (timestamp, TTI, coordonnées/zone), appartenance à la bbox de Casablanca, plage de valeurs TTI cohérente (0,9 à 10 sur ces données). Tout échec bloque l'ingestion vers Silver.
+À l'entrée de Silver : schéma, pas de nulls sur les colonnes clés, points dans la bbox, TTI entre 0,9 et 10. Un échec bloque le passage en Silver.
 
 ### 2.7 Gouvernance
 
-* **Catalogue :** tables Delta enregistrées dans le catalogue Spark local (metastore Derby).
-* **Lignage :** traçabilité assurée par `source_system` et `ingestion_timestamp`.
-* **Sécurité :** comptes de service MinIO dédiés avec politiques cloisonnées (lecture seule sur `gold` pour la BI).
+* Lignage : `source_system` et `ingestion_timestamp`.
+* Catalogue : metastore Spark local (Derby). Pour l'instant Bronze est écrit par chemin, sans enregistrement dans le catalogue.
+* Sécurité : comptes de service MinIO à créer. L'ingestion utilise encore le compte root, à corriger au bloc 3.
 
 ---
 
@@ -138,28 +137,31 @@ Validation déclarative à l'entrée de Silver : schéma, non-nullité des colon
 
 |Outil|Version|Rôle dans le projet|
 |-|-|-|
-|WSL2 + Ubuntu 22.04|WSL2|Environnement Linux sous Windows, plafonné en RAM par `.wslconfig`|
-|Docker Desktop + Compose|récent|Conteneurisation de MinIO, Kafka, Connect, MLflow, Postgres, Airflow, Superset, Grafana|
-|Python|3.11|Environnement d'exécution compatible PySpark 3.5.1, h3 et geopandas|
-|Java|17|JVM requise par PySpark|
-|PySpark|3.5.1|Traitement Batch, Structured Streaming, Spark SQL, MLlib|
-|delta-spark|3.1.0|Format transactionnel ACID sur MinIO|
-|hadoop-aws + aws-java-sdk-bundle|3.3.4 / 1.12.262|Connecteur `s3a://` vers MinIO|
-|spark-sql-kafka-0-10|3.5.1|Connecteur Kafka pour Structured Streaming|
-|PostgreSQL JDBC|42.7.3|Export des tables Gold vers PostgreSQL|
-|h3 (Python)|3.7.7|Indexation spatiale hexagonale (API v3)|
-|geopandas + shapely|récent|Manipulation des shapefiles OSM et découpage spatial|
-|pandas + openpyxl + pyarrow|pandas < 2.3|Conversion des fichiers Excel Mendeley en Parquet|
-|kafka-python|récent|Producteur Python de simulation de flux|
-|Apache Kafka + Zookeeper|Confluent 7.5.0|Bus de messages temps réel|
-|Kafka Connect|Confluent 7.5.0|Connectivité Kafka (`tum-connect:local`)|
-|MinIO|compilé depuis sources|Stockage objet S3 local (`bronze`, `silver`, `gold`)|
-|Great Expectations|version figée|Tests de qualité des données avant Silver|
-|MLflow|2.12.1|Tracking des runs ML et registre de modèles|
-|PostgreSQL|16|Base de service BI et métadonnées Airflow|
-|Apache Airflow|2.10.5|Orchestration des pipelines|
-|Apache Superset|4.1.1|Tableaux de bord décisionnels et cartes H3|
-|Grafana|11.4.0|Monitoring temps réel et alertes|
+|WSL2 + Ubuntu 22.04|WSL2|Linux sous Windows, RAM plafonnée par `.wslconfig`|
+|Docker Desktop + Compose|récent|MinIO, Kafka, Connect, MLflow, Postgres, Airflow, Superset, Grafana|
+|Python|3.11|Compatible PySpark 3.5.1, h3 et geopandas|
+|Java|17|JVM pour PySpark|
+|PySpark|3.5.1|Batch, Structured Streaming, Spark SQL, MLlib|
+|delta-spark|3.1.0|Tables ACID sur MinIO|
+|hadoop-aws + aws-java-sdk-bundle|3.3.4 / 1.12.262|Connecteur `s3a://`|
+|spark-sql-kafka-0-10|3.5.1|Kafka vers Structured Streaming|
+|PostgreSQL JDBC|42.7.3|Export Gold vers Postgres|
+|h3 (Python)|3.7.7|Index hexagonal (API v3)|
+|geopandas + shapely|lock file|Shapefiles OSM|
+|pandas + openpyxl + pyarrow|pandas < 2.3|Excel Mendeley vers Parquet|
+|kafka-python|lock file|Producteur de rejeu|
+|unittest|bibliothèque standard|Tests (`tests/`)|
+|Apache Kafka + Zookeeper|Confluent 7.5.0|Bus de messages|
+|Kafka Connect|Confluent 7.5.0|Archive JSON (`tum-connect:local`)|
+|MinIO|compilé depuis les sources|Stockage S3 local|
+|Great Expectations|lock file|Qualité avant Silver|
+|MLflow|2.12.1|Suivi des runs ML|
+|PostgreSQL|16|Base BI et métadonnées Airflow|
+|Apache Airflow|2.10.5|Orchestration|
+|Apache Superset|4.1.1|Tableaux de bord et cartes H3|
+|Grafana|11.4.0|Monitoring temps réel|
+
+« lock file » : la version exacte est dans `requirements.lock.txt`.
 
 ---
 
@@ -167,31 +169,61 @@ Validation déclarative à l'entrée de Silver : schéma, non-nullité des colon
 
 ### 4.1 OpenStreetMap Maroc (Geofabrik)
 
-* **Source :** https://download.geofabrik.de/africa/morocco/morocco-latest-free.shp.zip (les fichiers du Maroc sont dans le dossier `morocco/` ; l'ancienne adresse renvoie `404`).
-* **Couches utiles :** `gis_osm_roads_free_1` (voirie), `gis_osm_transport_free_1` (arrêts), `gis_osm_railways_free_1` (voies ferrées).
-* **Bbox Casablanca :** longitude `[-7.75, -7.38]`, latitude `[33.45, 33.65]`.
-* **Points d'attention :** on calcule la longueur de voirie par hexagone et par type (`fclass`), et on impute une vitesse par défaut lorsque `maxspeed == 0`.
+Source : https://download.geofabrik.de/africa/morocco/morocco-latest-free.shp.zip (environ 470 Mo). Les fichiers du Maroc sont maintenant dans le dossier `morocco/`, l'ancienne adresse renvoie `404`. Seul le `.shp.zip` sert, pas le `.osm.pbf` ni le `.gpkg.zip`.
+
+On garde trois couches : `gis_osm_roads_free_1` (voirie), `gis_osm_transport_free_1` (arrêts) et `gis_osm_railways_free_1` (voies ferrées), filtrées sur longitude `[-7.75, -7.38]` et latitude `[33.45, 33.65]`.
+
+Avec l'extrait du 9 décembre (celui de la release), on obtient 52 942 routes, 1 955 points de transport et 592 tronçons ferrés. Les bornes des routes et des rails dépassent un peu la bbox : le filtre garde en entier toute ligne qui la touche. C'est normal.
+
+Pour le bloc 2 : calculer la longueur de voirie par hexagone et par type (`fclass`), et mettre une vitesse par défaut quand `maxspeed == 0`.
 
 ### 4.2 Mendeley : Dataset for traffic analysis in Casablanca, Morocco
 
-* **Source :** https://data.mendeley.com/datasets/8hj76bpzpv (téléchargement manuel).
-* **Structure :** 440 trajectoires Waze relevées toutes les heures sur 7 jours, soit 73 920 lignes, plus des variables pour 22 communes. Le classeur contient une feuille de coordonnées (110 points), quatre feuilles par commune et une feuille par jour.
-* **En-têtes :** les feuilles journalières ont des lignes de titre, des cellules fusionnées et 24 colonnes horaires. Un `pd.read_excel` direct les lit mal : on utilise `ingestion/mendeley.py`.
-* **Coordonnées :** origine et destination ont leurs latitude et longitude. La projection des communes avec `h3.polyfill` est inutile.
-* **Unités :** un temps de trajet ≥ 1000 est à diviser par 1000 (`10283` = 10,283 min, 42 174 valeurs). Une distance ≥ 100 est en mètres. Bronze garde les valeurs brutes ; le producteur les convertit et Silver devra appliquer les mêmes règles (`spark_jobs/common/cleaning.py`).
-* **Dates :** le fichier donne seulement le jour de la semaine et l'heure. Le rejeu fabrique une semaine à partir de `REFERENCE_MONDAY=2026-01-05`. À signaler dans le rapport.
-* **TTI :** on garde la colonne source. Elle ne correspond au rapport temps/distance que sur environ 69 % des lignes, donc on ne la recalcule pas.
-* **Adaptation :** granularité horaire (`WINDOW_MINUTES=60`).
+Source : https://data.mendeley.com/datasets/8hj76bpzpv (Rouky et Bousouf, 2023, CC BY 4.0, à citer dans le rapport).
+
+Le classeur contient une feuille `Summary`, une feuille de coordonnées, quatre tables par commune et sept feuilles journalières. Les feuilles journalières ont des lignes de titre, des cellules fusionnées et 24 colonnes horaires, d'où le parseur `ingestion/mendeley.py`. Au total :
+
+* 440 trajectoires sur 22 communes, soit 440 × 7 × 24 = 73 920 lignes ;
+* 110 points GPS distincts en origine et destination. On utilise ces points directement, pas besoin de `h3.polyfill` sur les communes ;
+* quatre tables de contexte de 22 lignes : `population`, `stations`, `roads`, `land_use`.
+
+Les unités sont mélangées :
+
+|Colonne|Problème|Règle|
+|-|-|-|
+|`travel_time_raw`|`10283` veut dire 10,283 min (42 174 lignes)|diviser par 1000 si ≥ 1000|
+|`distance_raw`|des mètres (`9954`) et des kilomètres (`6.53`)|diviser par 1000 si ≥ 100|
+
+Bronze garde les valeurs brutes, sans retouche. La conversion est dans `spark_jobs/common/cleaning.py` : le producteur Kafka l'utilise déjà et Silver devra l'utiliser aussi. La colonne `tti` reste celle de la source. Elle ne correspond au rapport temps/distance que sur environ 69 % des lignes, donc on ne la recalcule pas. La distance d'une même paire change parfois d'un jour à l'autre (254 paires sur 440).
+
+Il n'y a aucune date, seulement le jour de la semaine et l'heure. Le producteur fabrique une semaine à partir de `REFERENCE_MONDAY` (`2026-01-05` par défaut), qui doit être un lundi. Les `event_time` sont donc synthétiques, à dire dans le rapport.
 
 ### 4.3 Partage des données filtrées
 
-Un seul membre télécharge le shapefile national, le filtre sur la bbox de Casablanca et partage l'archive légère `casa_osm.zip` (via GitHub Release ou Drive). Le dossier `data/` est exclu de Git. L'archive doit avoir été filtrée avec la bbox `-7.38`.
+`data/` est exclu de Git. Les fichiers utiles (les trois Parquet OSM et le `.xlsx`, environ 7 Mo) sont dans la release `data-v1`, ce qui évite de retélécharger 470 Mo :
+
+```bash
+cd ~/projets/Tracking-UM
+wget -O /tmp/tracking-um-data.zip https://github.com/MostafaHdfMEr/Tracking-UM/releases/download/data-v1/tracking-um-data.zip
+unzip -o /tmp/tracking-um-data.zip
+```
+
+Pour publier une nouvelle version, on crée l'archive puis on la joint à une release sur GitHub. Le nom d'utilisateur Windows n'est pas le même que celui d'Ubuntu, il faut donc le chercher :
+
+```bash
+ls /mnt/c/Users                        # repérer son nom Windows
+WINDL=/mnt/c/Users/LOQ/Downloads       # remplacer LOQ par le sien
+sudo apt-get install -y zip
+zip -r "$WINDL/tracking-um-data.zip" data/raw/osm_casa data/raw/mendeley/*.xlsx
+```
+
+Dans les notes de la release, garder les deux crédits (Mendeley CC BY 4.0, et © contributeurs OpenStreetMap, ODbL).
 
 ### 4.4 Pipeline par couche
 
-1. **Bronze :** ingestion brute en Delta avec `ingestion_timestamp` et `source_system`.
-2. **Silver :** validation Great Expectations -> nettoyage, conversion des unités & suppression des IDs -> calcul `h3_index` (res 8) & `window_start` -> enrichissement OSM.
-3. **Gold :** agrégation spatio-temporelle `(h3_index, window_start)` -> tables `gold_batch` et `gold_speed` -> vue `gold_cube` -> export JDBC vers Postgres + table de features ML.
+1. Bronze : chargement brut en Delta avec `ingestion_timestamp` et `source_system`.
+2. Silver : validation Great Expectations, nettoyage et conversion des unités, suppression des identifiants, `h3_index` (résolution 8) et `window_start`, puis enrichissement OSM (voir le point à trancher en section 7).
+3. Gold : agrégation `(h3_index, window_start)`, tables `gold_batch` et `gold_speed`, vue `gold_cube`, export Postgres et table de features.
 
 ---
 
@@ -223,10 +255,10 @@ wsl -l -v
 wsl --install -d Ubuntu-22.04
 wsl --set-default Ubuntu-22.04
 
-# Configurer les limites RAM/CPU (adapter selon tableau 5.0)
+# Limites RAM/CPU (adapter avec le tableau 5.0)
 Set-Content -Path "$env:USERPROFILE\.wslconfig" -Value "[wsl2]","memory=10GB","processors=6","swap=4GB"
 
-# Redémarrer WSL pour appliquer la configuration
+# Redémarrer WSL pour appliquer
 wsl --shutdown
 ```
 
@@ -238,77 +270,81 @@ nproc
 
 ### 5.2 Configuration réseau & DNS WSL2 + Docker Desktop (Indispensable)
 
-> **Pourquoi cette étape ?** Par défaut, WSL2 régénère `/etc/resolv.conf` avec `10.255.255.254` et Docker télécharge plusieurs couches en parallèle, ce qui provoque des timeouts (`TLS handshake timeout`, `timeout awaiting response headers` ou `UnknownHostException`) lors des pulls et builds. On verrouille le DNS sur Google/Cloudflare (`8.8.8.8`, `1.1.1.1`).
+WSL2 régénère `/etc/resolv.conf` avec `10.255.255.254` et Docker télécharge plusieurs couches en parallèle. Chez nous ça a donné des `TLS handshake timeout`, des `timeout awaiting response headers` et des `UnknownHostException`. On fixe le DNS sur `8.8.8.8` et `1.1.1.1`.
 
-1. **Dans Ubuntu (WSL2) :** empêcher WSL2 d'écraser `/etc/resolv.conf` et fixer les serveurs DNS :
+1. **Dans Ubuntu (WSL2) :**
 ```bash
-# Bloquer la génération automatique du resolv.conf par WSL
+# Empêcher WSL de réécrire resolv.conf
 sudo tee /etc/wsl.conf > /dev/null << 'EOF'
 [network]
 generateResolvConf = false
 EOF
 
-# Remplacer le DNS interne WSL par 8.8.8.8 et 1.1.1.1
 sudo rm -f /etc/resolv.conf
 sudo tee /etc/resolv.conf > /dev/null << 'EOF'
 nameserver 8.8.8.8
 nameserver 1.1.1.1
 EOF
-
-# Vérifier que le fichier est bien pris en compte
 cat /etc/resolv.conf
 ```
 
 2. **Dans Docker Desktop (Windows) :**
-   * Aller dans **Settings -> General** : cocher *Use the WSL 2 based engine*.
-   * Aller dans **Settings -> Resources -> WSL integration** : activer *Ubuntu-22.04*.
-   * Aller dans **Settings -> Docker Engine** : ajouter les DNS publics et limiter les téléchargements simultanés à `1` pour éviter les timeouts CDN :
+   * **Settings -> General** : cocher *Use the WSL 2 based engine*.
+   * **Settings -> Resources -> WSL integration** : activer *Ubuntu-22.04*.
+   * **Settings -> Docker Engine** : ajouter ceci, puis **Apply & restart**.
    ```json
    {
      "dns": ["8.8.8.8", "1.1.1.1"],
      "max-concurrent-downloads": 1
    }
    ```
-   * Cliquer sur **Apply & restart**.
 
 3. **Vérification dans Ubuntu (WSL2) :**
 ```bash
 docker --version && docker compose version
+getent hosts github.com repo1.maven.org
 ```
 
-**Repli si les noms ne se résolvent pas.** Certains réseaux bloquent les DNS publics : `getent hosts repo1.maven.org` ne renvoie alors rien, même avec `8.8.8.8` en place. Essayer le résolveur fourni par WSL, qui passe par Windows :
+Si `getent` ne renvoie rien alors que `8.8.8.8` est en place, le réseau bloque sûrement les DNS publics. On peut essayer le résolveur de WSL, qui passe par Windows :
 
 ```bash
 echo 'nameserver 10.255.255.254' | sudo tee /etc/resolv.conf
 getent hosts repo1.maven.org
 ```
 
-Si Windows lui-même ne résout pas le nom (`nslookup repo1.maven.org` dans PowerShell), changer de réseau.
+Si seul `github.com` bloque, un contournement temporaire par `/etc/hosts` dépanne. D'abord dans **PowerShell** :
+
+```powershell
+nslookup github.com
+```
+
+Puis dans **Ubuntu**, avec l'adresse affichée par `nslookup` (sous `Name:`, pas celle du serveur DNS) :
+
+```bash
+IP=140.82.121.4     # exemple, mettre l'adresse obtenue
+echo "$IP github.com" | sudo tee -a /etc/hosts
+# une fois le clone ou le push terminé
+sudo sed -i '/ github\.com$/d' /etc/hosts
+```
+
+L'adresse de GitHub peut changer, donc on ne laisse pas la ligne. Si Windows ne résout pas non plus, changer de réseau.
 
 ### 5.3 Dépôt et structure du projet
 
-Le projet doit toujours être cloné dans le système de fichiers Linux (`~/projets/Tracking-UM`), jamais sous `/mnt/c` (performances disque très lentes sous WSL2).
+Cloner dans le système de fichiers Linux (`~/projets/Tracking-UM`), jamais sous `/mnt/c`, qui est très lent sous WSL2.
 
 Terminal : **Ubuntu (WSL2)**.
 
 ```bash
-# Cloner le dépôt dans ~/projets
 mkdir -p ~/projets && cd ~/projets
 git clone https://github.com/MostafaHdfMEr/Tracking-UM.git
 cd Tracking-UM
-
-# Créer l'arborescence si non présente
-mkdir -p data/{raw,bronze,silver,gold} ingestion spark_jobs/common quality airflow/dags notebooks docs .github scripts tests
-mkdir -p config/connectors config/postgres docker/minio docker/connect/plugins docker/airflow docker/mlflow
+git switch ingestion          # tant que ingestion n'est pas fusionnée dans main
+mkdir -p data/{raw/mendeley,bronze,silver,gold}
+cp .env.example .env          # puis mettre un MINIO_ROOT_PASSWORD d'au moins 8 caractères
 ```
 
-Configurer les variables d'environnement locales (`.env` est ignoré par Git) :
-```bash
-cp .env.example .env
-# IMPORTANT : éditer .env et mettre un MINIO_ROOT_PASSWORD d'au moins 8 caractères
-```
-
-Contenu de référence de `.env.example` :
+Contenu de `.env` (jamais commité). Les cinq dernières lignes sont facultatives : `config/settings.py` a les mêmes valeurs par défaut.
 ```env
 MINIO_ROOT_USER=tum_admin
 MINIO_ROOT_PASSWORD=change-me-8chars
@@ -327,6 +363,7 @@ SPARK_DRIVER_MEMORY=2g
 WINDOW_MINUTES=60
 H3_RESOLUTION=8
 REPLAY_SPEED=3600
+
 KAFKA_TOPIC=traffic_events
 BRONZE_PATH=s3a://bronze
 CONNECT_URL=http://localhost:8083
@@ -334,49 +371,84 @@ REFERENCE_MONDAY=2026-01-05
 CASA_BBOX=-7.75,33.45,-7.38,33.65
 ```
 
+Qui travaille sur quelle branche :
+
+|Branche|Part de|Contenu|
+|-|-|-|
+|`main`|set-up|version finale, on y fusionne par pull request|
+|`ingestion`|`main`|Bloc 1 : Bronze, puis Silver|
+|`ML`|`ingestion`|Bloc 2 : Gold et modèle|
+|`BI`|`ML`|Bloc 3 : Airflow, Superset, Grafana|
+
+```bash
+# Membre ML, la première fois
+git fetch origin
+git switch -c ML origin/ingestion
+git push -u origin ML
+
+# Membre ML, pour récupérer les nouveautés d'ingestion (après avoir commité son travail)
+git switch ML
+git pull --no-rebase origin ingestion
+
+# Membre BI, quand Gold est poussé
+git fetch origin
+git switch -c BI origin/ML
+git push -u origin BI
+```
+
+À la fin, on fusionne `ingestion`, puis `ML`, puis `BI` dans `main`, dans cet ordre.
+
+Avant chaque commit, lire `git status --short` : ni `.env`, ni `data/`, ni `__pycache__` ne doivent apparaître. Les fichiers copiés depuis Windows traînent parfois un jumeau `nom:Zone.Identifier`. `.gitignore` les ignore, et on peut les supprimer avec :
+
+```bash
+find . -name '*:Zone.Identifier' -delete
+```
+
 ### 5.4 Python 3.11, Java 17 et environnement virtuel
 
 Terminal : **Ubuntu (WSL2)**, dans `~/projets/Tracking-UM`.
 
 ```bash
-# Installer Python 3.11 et OpenJDK 17
 sudo apt-get update
 sudo apt-get install -y software-properties-common git curl unzip
 sudo add-apt-repository -y ppa:deadsnakes/ppa
 sudo apt-get update
 sudo apt-get install -y python3.11 python3.11-venv python3.11-dev openjdk-17-jdk-headless
 
-# Créer et activer le venv Python 3.11
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install -r requirements.txt
+pip install -r requirements.txt      # en cas de conflit : requirements.lock.txt
 ```
 
 Vérification :
 ```bash
-python --version     # Doit afficher Python 3.11.x
-java -version        # Doit afficher openjdk 17
+python --version     # Python 3.11.x
+java -version        # openjdk 17
 python -c "import pyspark, delta, h3, geopandas, mlflow, great_expectations, kafka; print('env OK')"
 python -c "import h3; print(h3.geo_to_h3(33.5731, -7.5898, 8))"
 ```
 
+Il faut réactiver le venv (`source .venv/bin/activate`) dans chaque nouveau terminal.
+
 ### 5.5 VS Code
 
-Depuis **Ubuntu (WSL2)** dans `~/projets/Tracking-UM` :
+Depuis **Ubuntu (WSL2)**, dans `~/projets/Tracking-UM` :
 ```bash
 code .
 ```
-* Vérifier en bas à gauche que VS Code affiche **`WSL: Ubuntu-22.04`**.
-* Ouvrir la palette (`Ctrl+Shift+P`) -> **`Python: Select Interpreter`** -> choisir `.venv/bin/python`.
+* En bas à gauche, VS Code doit afficher **`WSL: Ubuntu-22.04`**.
+* `Ctrl+Shift+P`, **Python: Select Interpreter**, choisir `.venv/bin/python`.
 
 ### 5.6 Stack Docker avec profils mémoire
 
 Terminal : **Ubuntu (WSL2)**, dans `~/projets/Tracking-UM`.
 
+Tous les fichiers ci-dessous sont déjà dans le dépôt. Pas besoin de relancer les `cat` après un clone, ils sont là pour référence ou pour réparer un fichier abîmé.
+
 #### 1. Dockerfiles du projet
 
-`docker/minio/Dockerfile` (compilation de MinIO et `mc` depuis les sources Go, car `minio/minio` n'est plus sur Docker Hub) :
+`docker/minio/Dockerfile` compile MinIO et `mc` depuis les sources Go :
 ```bash
 cat > docker/minio/Dockerfile << 'EOF'
 FROM golang:1.24-bookworm AS build
@@ -391,14 +463,12 @@ ENTRYPOINT ["minio"]
 EOF
 ```
 
-`docker/connect/Dockerfile` (image officielle Confluent, plus les plugins placés à la main dans `docker/connect/plugins/`, sans appel réseau à `api.hub.confluent.io`) :
+`docker/connect/Dockerfile` part de l'image Confluent et copie les plugins posés à la main dans `docker/connect/plugins/`, sans appel à `api.hub.confluent.io` :
 ```bash
-mkdir -p docker/connect/plugins && touch docker/connect/plugins/.gitkeep
 cat > docker/connect/Dockerfile << 'EOF'
 FROM confluentinc/cp-kafka-connect:7.5.0
 COPY plugins/ /usr/share/confluent-hub-components/
 EOF
-printf 'docker/connect/plugins/*\n!docker/connect/plugins/.gitkeep\n' >> .gitignore   # une seule fois
 ```
 
 `docker/mlflow/Dockerfile` :
@@ -441,7 +511,6 @@ x-s3-credentials: &s3-credentials
   AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
 
 services:
-  # ---------- Toujours actif ----------
   minio:
     build: ./docker/minio
     image: tum-minio:local
@@ -454,7 +523,6 @@ services:
     volumes: ["minio_data:/data"]
     mem_limit: 512m
 
-  # ---------- Profil ingestion ----------
   zookeeper:
     image: confluentinc/cp-zookeeper:7.5.0
     profiles: ["ingestion", "full"]
@@ -480,6 +548,7 @@ services:
     mem_limit: 1g
 
   kafka-connect:
+    dns: ["8.8.8.8", "1.1.1.1"]
     build: ./docker/connect
     image: tum-connect:local
     profiles: ["ingestion", "full"]
@@ -504,7 +573,6 @@ services:
       KAFKA_HEAP_OPTS: "-Xmx512M -Xms256M"
     mem_limit: 1g
 
-  # ---------- Profil ml (Spark tourne en local dans le venv) ----------
   mlflow:
     build: ./docker/mlflow
     image: tum-mlflow:local
@@ -532,7 +600,6 @@ services:
       - ./config/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     mem_limit: 256m
 
-  # ---------- Profil bi ----------
   airflow:
     build:
       context: .
@@ -591,153 +658,191 @@ EOF
 #### 3. Build et démarrage de MinIO
 
 ```bash
-# Valider la syntaxe du compose
 docker compose config -q && echo "compose OK"
-
-# Compiler l'image tum-minio:local (prend quelques minutes la 1ère fois) et démarrer MinIO
-docker compose build minio
+docker compose build minio        # quelques minutes la première fois
 docker compose up -d minio
 docker compose ps
 ```
 
-Vérification : la console web MinIO est accessible sur `http://localhost:9001` avec les identifiants du fichier `.env`.
+La console MinIO est sur `http://localhost:9001`, avec les identifiants du `.env`.
 
 ### 5.7 Création des buckets MinIO (`bronze`, `silver`, `gold`)
 
-Terminal : **Ubuntu (WSL2)** (exécuter `mc` à l'intérieur du conteneur `minio` car `mc` n'est pas installé sur l'hôte Ubuntu).
+`mc` est dans le conteneur, pas sur Ubuntu :
 
 ```bash
 docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc mb -p local/bronze local/silver local/gold && mc ls local'
 ```
 
-Vérification : la commande affiche `bronze/`, `gold/` et `silver/`.
+On doit voir `bronze/`, `gold/` et `silver/`. Le message de `mc` qui demande de mettre à jour les identifiants au premier lancement est normal.
 
 ### 5.8 Kafka, Kafka Connect et création du topic `traffic_events`
 
 Terminal : **Ubuntu (WSL2)**, dans `~/projets/Tracking-UM`.
 
 ```bash
-# 1. Puller les images Confluent séquentiellement (évite les timeouts parallèles)
+# Images une par une, pour éviter les timeouts
 docker pull confluentinc/cp-zookeeper:7.5.0
 docker pull confluentinc/cp-kafka:7.5.0
 docker pull confluentinc/cp-kafka-connect:7.5.0
 
-# 2. Construire tum-connect:local sans re-télécharger depuis Docker Hub (--pull=false)
+# Le contexte de build est docker/connect (à cause du COPY plugins/)
 docker build --pull=false -t tum-connect:local docker/connect
 
-# 3. Démarrer le profil ingestion sans rebuild ni re-pull
 docker compose --profile ingestion up -d --no-build --pull never
 
-# 4. Créer le topic Kafka traffic_events (attendre ~10s que le broker soit prêt)
-docker compose exec kafka kafka-topics \
-  --bootstrap-server localhost:29092 \
-  --create \
-  --if-not-exists \
-  --topic traffic_events \
-  --partitions 1 \
-  --replication-factor 1
-
-# 5. Vérifier que le topic est bien créé et tester le client Python
+# Attendre une dizaine de secondes
+docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --create --if-not-exists --topic traffic_events --partitions 1 --replication-factor 1
 docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --list
-python -c "from kafka import KafkaProducer; KafkaProducer(bootstrap_servers='localhost:9092'); print('Kafka OK')"
 ```
 
-Kafka affiche un `WARNING` sur les noms contenant `.` ou `_` : il est sans effet ici. Sans la ligne `Created topic`, le topic existait déjà.
+Kafka affiche un `WARNING` à propos des `.` et `_` dans les noms de topics, on peut l'ignorer. S'il n'y a pas de ligne `Created topic`, c'est que le topic existait déjà.
 
 #### Connecteur S3 Sink (archive JSON dans Bronze)
 
-Le Cahier des Charges demande Kafka Connect vers Bronze. *À valider : pas encore testé sur nos machines.*
+Le Cahier des Charges demande Kafka Connect vers Bronze. Spark écrit déjà la table Delta, le connecteur ajoute une copie JSON brute. Pas encore testé sur nos machines.
 
-1. Télécharger le ZIP **10.6.x** depuis https://www.confluent.io/hub/confluentinc/kafka-connect-s3 (navigateur Windows).
+1. Depuis le navigateur Windows, télécharger le ZIP **10.6.x** sur https://www.confluent.io/hub/confluentinc/kafka-connect-s3
 2. L'extraire, reconstruire l'image et enregistrer le connecteur :
+
 ```bash
-S3ZIP=$(find /mnt/c/Users/*/Downloads -maxdepth 1 -name 'confluentinc-kafka-connect-s3-*.zip' 2>/dev/null | head -1)
+S3ZIP=$(find /mnt/c/Users/*/Downloads -maxdepth 1 -name 'confluentinc-kafka-connect-s3-10.6.*.zip' 2>/dev/null | head -1)
+echo "$S3ZIP"                                   # doit afficher un chemin
 unzip -o "$S3ZIP" -d docker/connect/plugins/
+
 docker compose --profile ingestion build kafka-connect
 docker compose --profile ingestion up -d --no-build kafka-connect
 sleep 60
+curl -s http://localhost:8083/connector-plugins | grep -q S3SinkConnector && echo "plugin OK" || echo "plugin absent"
+
 curl -s -X POST -H "Content-Type: application/json" --data @config/connectors/s3-sink-bronze.json http://localhost:8083/connectors
-curl -s http://localhost:8083/connectors/s3-sink-bronze/status   # connecteur et tâche RUNNING
+curl -s http://localhost:8083/connectors/s3-sink-bronze/status     # connecteur et tâche RUNNING
 ```
 
----
+Les ZIP du plugin sont dans `.gitignore`, chacun refait cette étape chez lui.
 
 ### 5.9 Spark vers MinIO, Kafka et Postgres
 
-La session Spark est centralisée dans `spark_jobs/common/spark_session.py` via la fonction `get_spark()`.
+La session Spark est définie une seule fois, dans `spark_jobs/common/spark_session.py` (`get_spark()`), avec ces paquets Maven :
 
-Paquets Maven requis :
 * `io.delta:delta-spark_2.12:3.1.0`
 * `org.apache.hadoop:hadoop-aws:3.3.4`
 * `com.amazonaws:aws-java-sdk-bundle:1.12.262`
 * `org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1`
 * `org.postgresql:postgresql:42.7.3`
 
-Test de fumée (MinIO démarré, `.venv` activé) :
+Test de fumée (MinIO démarré, venv activé) :
 ```bash
-python -m scripts.smoke_s3a     # attendu : PASS  Delta round trip on MinIO, rows = 5
+python -m scripts.smoke_s3a     # PASS  Delta round trip on MinIO, rows = 5
 ```
 
-Le premier lancement télécharge environ 340 Mo de JAR dans `~/.ivy2`. Les `WARN` `NativeCodeLoader` et `MetricsConfig` sont sans effet. Le niveau de log `WARN` se garde tel quel : il ne change que les messages affichés, pas les résultats.
-
----
+Le premier lancement télécharge environ 340 Mo de JAR dans `~/.ivy2`, donc il faut un réseau correct. Les `WARN` `NativeCodeLoader`, `MetricsConfig` et `Truncated the string representation` sont sans effet. On laisse le niveau de log sur `WARN` : il ne change que ce qui s'affiche.
 
 ### 5.10 Télécharger, filtrer et vérifier les données
 
-Terminal : **Ubuntu (WSL2)**, venv activé, dans `~/projets/Tracking-UM`.
+Terminal : **Ubuntu (WSL2)**, venv activé, dans `~/projets/Tracking-UM`. Toutes les commandes `python -m` se lancent depuis la racine du dépôt.
 
 #### 1. OpenStreetMap Casablanca (filtrage immédiat sur la bbox)
 
-Seul le fichier `.shp.zip` est nécessaire (environ 470 Mo). Inutile de prendre le `.osm.pbf` ou le `.gpkg.zip`.
+Avec la release `data-v1` (4.3), les Parquet sont déjà là et on passe au point 2. Pour repartir de Geofabrik :
 
 ```bash
-mkdir -p data/raw/mendeley
 wget -O data/raw/morocco-latest-free.shp.zip https://download.geofabrik.de/africa/morocco/morocco-latest-free.shp.zip
-unzip -tq data/raw/morocco-latest-free.shp.zip      # attendu : No errors detected
-python -m ingestion.filter_osm                      # lit le ZIP, écrit data/raw/osm_casa/*.parquet
-
-# Supprimer l'archive nationale une fois filtrée
-rm data/raw/morocco-latest-free.shp.zip
+unzip -tq data/raw/morocco-latest-free.shp.zip     # No errors detected
+python -m ingestion.filter_osm                     # lit le ZIP, écrit data/raw/osm_casa/*.parquet
+rm data/raw/morocco-latest-free.shp.zip            # l'archive nationale ne sert plus
 ```
+
+Les comptes changent un peu d'un extrait Geofabrik à l'autre.
 
 #### 2. Dataset Mendeley (audit et conversion en Parquet)
 
-Télécharger le fichier `.xlsx` depuis https://data.mendeley.com/datasets/8hj76bpzpv, puis le copier (un seul `.xlsx` dans le dossier).
+Sans la release, télécharger le `.xlsx` sur Mendeley puis le copier (un seul `.xlsx` dans le dossier) :
 
 ```bash
 cp /mnt/c/Users/*/Downloads/"Dataset for traffic analysis in Casablanca, Morocco.xlsx" data/raw/mendeley/
-python -m ingestion.convert_mendeley    # traffic (73920, 13) et 4 tables de 22 lignes
-python -m ingestion.audit_raw           # aucune ligne ??
 ```
+
+Puis, dans tous les cas :
+
+```bash
+python -m ingestion.convert_mendeley    # traffic (73920, 13) et 4 tables de 22 lignes
+python -m ingestion.audit_raw
+```
+
+L'audit doit sortir, sans aucune ligne `??` : 73 920 lignes, 22 communes, 440 trajectoires, 0 null, 0 doublon, 42 174 temps ≥ 1000, 110 points GPS et 0 hors bbox.
 
 #### 3. Chargement Bronze et rejeu Kafka
 
-Profil `ingestion` démarré et topic créé (5.8).
+Il faut le profil `ingestion` démarré et le topic créé (5.8).
+
+Batch :
 
 ```bash
-python -m ingestion.load_bronze              # Delta : Mendeley et OSM
-python -m ingestion.producer --max-hours 2   # attendu : sent=880
-python -m spark_jobs.stream_bronze --once    # Kafka -> Delta
-python -m scripts.integration_test           # PASS ; SKIP sans le plugin S3
+python -m ingestion.load_bronze
+```
+
+|Table sous `s3a://bronze/`|Lignes attendues|
+|-|-|
+|`mendeley/traffic`|73 920|
+|`mendeley/population`, `stations`, `roads`, `land_use`|22 chacune|
+|`osm/roads`, `osm/transport`, `osm/railways`|52 942, 1 955, 592 (avec `data-v1`)|
+
+Toutes les tables ont `ingestion_timestamp` et `source_system`. `load_bronze` écrase les tables, on peut le relancer.
+
+Streaming. Le producteur rejoue la semaine heure par heure, 440 messages par heure. Avec `REPLAY_SPEED=3600`, une heure simulée dure une seconde et la semaine complète (73 920 messages) prend environ 3 minutes.
+
+```bash
+python -m ingestion.producer --dry-run          # affiche un message sans rien envoyer
+python -m ingestion.producer --max-hours 2      # finit sur sent=880
+docker compose exec kafka kafka-get-offsets --bootstrap-server localhost:29092 --topic traffic_events
+python -m spark_jobs.stream_bronze --once       # vide le topic vers bronze/kafka/traffic_events, puis s'arrête
+```
+
+En continu, avec deux terminaux :
+
+```bash
+python -m spark_jobs.stream_bronze      # terminal 1, Ctrl+C pour arrêter
+python -m ingestion.producer            # terminal 2, semaine complète
+```
+
+Le producteur ajoute à la fin du topic. Si on rejoue, Bronze contient des doublons : c'est voulu, Silver dédoublonnera sur `event_id`.
+
+#### 4. Vérifier et tester
+
+```bash
+python scripts/preflight.py                       # versions, fichiers, .env, ports
+python -m unittest discover -s tests -t . -v      # 14 tests, il faut le .xlsx mais pas Docker
+python -m scripts.integration_test                # stack démarrée, ajoute 1 760 messages
 python -m ingestion.verify_bronze
 ```
 
-Le test d'intégration ajoute 1 760 messages au topic. Des doublons dans Bronze sont normaux après un nouveau rejeu : Silver dédoublonnera sur `event_id`.
+On utilise `unittest`, `pytest` n'est pas dans `requirements.txt`. Dans `preflight`, un `FAIL` bloque et un `WARN` signale une étape pas encore faite. Le test d'intégration affiche des `PASS`, et un `SKIP` si le plugin S3 n'est pas installé. `verify_bronze` doit montrer `technical_nulls=0` partout et `unparsed` à 0 pour Kafka. `NOT READABLE` veut dire que la table n'a pas été chargée.
 
----
+Remise à zéro du streaming avant une démo (arrêter `stream_bronze` d'abord) :
+
+```bash
+curl -s -X DELETE http://localhost:8083/connectors/s3-sink-bronze      # si le connecteur est enregistré
+docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --delete --topic traffic_events
+docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc rm -r --force local/bronze/kafka local/bronze/_checkpoints local/bronze/kafka_raw_json'
+sleep 5
+docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --create --topic traffic_events --partitions 1 --replication-factor 1
+```
+
+Puis réenregistrer le connecteur (5.8). Le topic, la table Kafka et le checkpoint se suppriment toujours ensemble.
 
 ### 5.11 Premier démarrage des outils du bloc 3 (BI & Orchestration)
 
-À exécuter uniquement lors du Bloc 3 :
+Seulement au bloc 3 (pas encore testé) :
 ```bash
 docker compose --profile bi up -d --build
 
-# Superset : initialisation initiale
+# Superset : initialisation
 docker compose --profile bi exec superset superset db upgrade
 docker compose --profile bi exec superset superset fab create-admin --username admin --firstname Admin --lastname Tum --email admin@example.com --password admin
 docker compose --profile bi exec superset superset init
 
-# Airflow : récupérer le mot de passe admin généré
+# Airflow : mot de passe admin généré
 docker compose --profile bi exec airflow cat /opt/airflow/standalone_admin_password.txt
 ```
 
@@ -749,9 +854,9 @@ docker compose --profile bi exec airflow cat /opt/airflow/standalone_admin_passw
 docker compose --profile ingestion up -d --no-build --pull never   # Bloc 1
 docker compose --profile ml up -d                                  # Bloc 2
 docker compose --profile bi up -d                                  # Bloc 3
-docker compose --profile full up -d                                # Démo complète (16 Go RAM)
-docker compose --profile full down                                 # Arrêt propre (conserve les volumes)
-docker stats --no-stream                                           # Suivi RAM en direct
+docker compose --profile full up -d                                # Démo complète (16 Go)
+docker compose --profile full down                                 # Arrêt propre (volumes conservés)
+docker stats --no-stream                                           # RAM en direct
 ```
 
 |Profil|Services|RAM approximative|Machine recommandée|
@@ -766,9 +871,15 @@ docker stats --no-stream                                           # Suivi RAM e
 
 ## 7. Organisation du trinôme (4 semaines)
 
-* **Bloc 1 (Semaine 1) — Ingestion, Lakehouse & Qualité :** Docker Compose, MinIO + buckets, Kafka + topic `traffic_events`, filtrage OSM/Mendeley, producteur Kafka, tables Bronze & Silver Delta, Great Expectations.
-* **Bloc 2 (Semaines 2-3) — Analytics & Machine Learning :** Module partagé `spark_jobs/common/` (nettoyage + H3 res 8), jointure OSM/trafic, `gold_batch` / `gold_speed` / vue `gold_cube`, export Postgres, entraînement `GBTRegressor` sous MLflow.
-* **Bloc 3 (Semaine 4) — Orchestration, BI & Gouvernance :** DAGs Airflow, dashboards Superset (cartes H3) et Grafana (temps réel), cloisonnement RGPD MinIO.
+|Bloc|Part de|Travail|Produit|
+|-|-|-|-|
+|1, semaine 1 : ingestion et qualité|fichiers bruts|Docker, MinIO, Kafka, filtrage OSM, Mendeley, producteur, Bronze, puis Silver avec Great Expectations|Bronze et Silver validés|
+|2, semaines 2 et 3 : analytics et ML|Silver|H3 res 8, jointure OSM, `gold_batch`, `gold_speed`, `gold_cube`, export Postgres, `GBTRegressor` + MLflow|Gold et modèle|
+|3, semaine 4 : orchestration et BI|Gold|DAGs Airflow, cartes H3 Superset, Grafana, comptes MinIO, RGPD|Chaîne automatisée et tableaux de bord|
+
+Le bloc 1 n'est pas fini avec Bronze : Silver et Great Expectations restent à écrire. En attendant, le bloc 2 peut explorer `data/raw/mendeley/parquet/traffic.parquet` en appliquant `cleaning.py`.
+
+À trancher ensemble : la jointure OSM apparaît à la fois dans Silver (2.3, 4.4) et dans le bloc 2. Proposition : Silver fait les unités, H3 et la qualité, et le bloc 2 fait la jointure en construisant Gold. Reste aussi à décider si un trajet est rattaché à l'hexagone d'origine ou aux deux extrémités.
 
 ---
 
@@ -776,64 +887,82 @@ docker stats --no-stream                                           # Suivi RAM e
 
 |Symptôme|Cause probable|Correction|
 |-|-|-|
-|`wsl: command not found` ou `Out-File: command not found`|Commande PowerShell exécutée dans Ubuntu (ou inversement)|Vérifier le terminal (`PS C:\...>` vs `user@PC:~$`)|
-|`pull access denied` sur `minio/minio`|Image officielle archivée sur Docker Hub|Builder `tum-minio:local` via `docker compose build minio` (5.6)|
-|`TLS handshake timeout` ou `timeout awaiting response headers`|Téléchargement parallèle Docker Hub ou DNS WSL2 instable|Fixer `8.8.8.8`/`1.1.1.1` dans `/etc/resolv.conf` + `max-concurrent-downloads: 1` dans Docker Desktop, et puller les images une par une (5.2 & 5.8)|
-|`UnknownHostException: api.hub.confluent.io` au build Connect|Domaine Confluent Hub bloqué ou injoignable|Placer le plugin à la main dans `docker/connect/plugins/` et builder avec `--pull=false` (5.8)|
-|`invalid argument "never" for "--pull" flag`|`docker build` attend `true` ou `false` (contrairement à `docker compose up`)|Utiliser `docker build --pull=false ...` et `docker compose up --pull never ...`|
-|`mc: command not found` dans Ubuntu|`mc` est installé dans le conteneur MinIO, pas sur l'hôte|Exécuter via `docker compose exec minio sh -c 'mc ...'` (5.7)|
-|Conteneur tué (code `137`)|Manque de mémoire RAM|Vérifier `docker stats`, lancer un seul profil à la fois, ajuster `mem_limit` ou `.wslconfig`|
-|`404 Not Found` sur Geofabrik|Ancienne adresse|Utiliser `.../africa/morocco/morocco-latest-free.shp.zip` (5.10)|
-|`repo1.maven.org not found` puis `JAVA_GATEWAY_EXITED`|WSL2 ne résout pas les noms, les JAR ne sont pas téléchargés|Vérifier avec `getent hosts repo1.maven.org`, appliquer le repli DNS (5.2), relancer|
-|`WARNING` Kafka sur les métriques (`.` ou `_`)|Avertissement standard|Rien à faire|
+|`wsl: command not found`, `Out-File: command not found`|Commande PowerShell lancée dans Ubuntu, ou l'inverse|Vérifier le terminal (`PS C:\...>` ou `user@PC:~$`)|
+|`bash: your-windows-user: No such file or directory`|Texte à remplacer copié tel quel (`<...>` est une redirection pour bash)|Mettre son nom Windows, visible avec `ls /mnt/c/Users`|
+|`Could not resolve host: github.com`|DNS WSL2|`/etc/resolv.conf`, puis le contournement `/etc/hosts` (5.2)|
+|`repo1.maven.org not found` puis `JAVA_GATEWAY_EXITED`|WSL2 ne résout pas les noms, les JAR ne descendent pas|`getent hosts repo1.maven.org`, repli DNS (5.2), relancer|
+|`TLS handshake timeout`, `timeout awaiting response headers`|Téléchargements parallèles ou DNS instable|DNS fixé, `max-concurrent-downloads: 1`, images une par une (5.2 et 5.8)|
+|`pull access denied` sur `minio/minio`|Image retirée de Docker Hub|`docker compose build minio` (5.6)|
+|`UnknownHostException: api.hub.confluent.io`|Confluent Hub injoignable au build|Poser le plugin à la main dans `docker/connect/plugins/` (5.8)|
+|`invalid argument "never" for "--pull" flag`|`docker build` attend `true` ou `false`|`docker build --pull=false`, mais `docker compose up --pull never`|
+|`404 Not Found` sur Geofabrik|Ancienne adresse|`.../africa/morocco/morocco-latest-free.shp.zip`|
+|`mc: command not found`|`mc` est dans le conteneur|`docker compose exec minio sh -c 'mc ...'` (5.7)|
+|`No module named config` ou `ingestion`|Pas à la racine du dépôt, script lancé par son chemin, ou mauvaise branche|`cd ~/projets/Tracking-UM`, `python -m ...`, `git switch ingestion`|
+|`pytest: command not found`|pytest n'est pas installé|`python -m unittest discover -s tests -t . -v`|
+|`preflight` : `one Mendeley workbook (0 found)`|`data/` n'est pas dans Git|Récupérer `data-v1` (4.3)|
+|`UnknownHostException: bronze.localhost` ou `bronze.minio`|Accès S3 en mode virtual-host|Garder `fs.s3a.path.style.access=true` : passer par `get_spark()`|
+|`UnknownHostException: minio` depuis Spark|Spark tourne sur Ubuntu, pas dans Docker|`S3_ENDPOINT=http://localhost:9000`|
+|`403`, `AccessDenied` sur `s3a://`|`.env` différent des identifiants de MinIO|Aligner, puis `docker compose up -d --force-recreate minio`|
+|`NoBrokersAvailable` ou timeout Kafka|Broker arrêté ou mauvaise adresse|Sur Ubuntu `localhost:9092`, entre conteneurs `kafka:29092`|
+|`stream_bronze` plante sur les offsets après suppression du topic|Ancien checkpoint|Supprimer `bronze/kafka` et `bronze/_checkpoints` (5.10)|
+|Colonnes parsées toutes nulles|Le message ne suit pas le schéma|Lire `raw_value`, comparer avec `SCHEMA` dans `stream_bronze.py`|
+|`plugin absent` ou connecteur introuvable|ZIP non extrait ou image pas reconstruite|Refaire les commandes du connecteur (5.8)|
+|Tâche du connecteur `FAILED`|Erreur S3 ou de conversion|`docker compose logs --tail 80 kafka-connect`|
+|`WARNING` Kafka sur les métriques (`.` ou `_`)|Message standard|Rien à faire|
+|Conteneur tué (code `137`)|Plus de RAM|`docker stats`, un profil à la fois, `SPARK_DRIVER_MEMORY=1g`|
 
 ---
 
 ## 9. Annexe : variante Dev Container (sans terminal Ubuntu)
 
-Alternative si un membre préfère travailler 100 % dans un conteneur VS Code via `.devcontainer/` (`Ctrl+Shift+P` -> *Dev Containers: Reopen in Container*). Dans ce mode, `.env` utilise les noms de services Docker (`S3_ENDPOINT=http://minio:9000`, `KAFKA_BOOTSTRAP=kafka:29092`, `MLFLOW_TRACKING_URI=http://mlflow:5000`, `POSTGRES_HOST=postgres`).
+Pour travailler entièrement dans un conteneur VS Code via `.devcontainer/` (`Ctrl+Shift+P`, *Dev Containers: Reopen in Container*). Le dépôt ne contient pas encore ce dossier et on n'a pas testé cette variante. Dans ce mode, `.env` utilise les noms de services Docker (`S3_ENDPOINT=http://minio:9000`, `KAFKA_BOOTSTRAP=kafka:29092`, `MLFLOW_TRACKING_URI=http://mlflow:5000`, `POSTGRES_HOST=postgres`).
 
 ---
 
 ## 10. Commandes essentielles pour démarrer cette tâche (Bloc 1 / Setup)
 
-Quand un membre du groupe récupère le projet pour lancer l'environnement et la couche d'ingestion sur sa machine (**Terminal Ubuntu WSL2**, dans `~/projets/Tracking-UM`) :
+Pour un membre qui a fait 5.1, 5.2 et installé Python 3.11 et Java 17 (5.4). Terminal **Ubuntu (WSL2)**.
 
 ```bash
-# 1. Activer l'environnement virtuel Python 3.11 et vérifier la config locale
+# 1. Code
+mkdir -p ~/projets && cd ~/projets
+git clone https://github.com/MostafaHdfMEr/Tracking-UM.git
+cd Tracking-UM
+git switch ingestion
+
+# 2. Python et configuration
+python3.11 -m venv .venv
 source .venv/bin/activate
-cp -n .env.example .env   # Penser à mettre un MINIO_ROOT_PASSWORD >= 8 caractères dans .env
+pip install -r requirements.txt
+cp -n .env.example .env        # puis éditer MINIO_ROOT_PASSWORD
 
-# 2. Vérifier le DNS WSL2 (8.8.8.8 et 1.1.1.1, ou le repli de la section 5.2)
-cat /etc/resolv.conf
+# 3. Données
+wget -O /tmp/tracking-um-data.zip https://github.com/MostafaHdfMEr/Tracking-UM/releases/download/data-v1/tracking-um-data.zip
+unzip -o /tmp/tracking-um-data.zip
 
-# 3. Construire et démarrer MinIO, puis créer les buckets bronze, silver et gold
+# 4. MinIO et buckets
 docker compose build minio
 docker compose up -d minio
 docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc mb -p local/bronze local/silver local/gold && mc ls local'
 
-# 4. Puller les images Kafka/Zookeeper/Connect une par une et builder tum-connect:local
+# 5. Kafka et Connect
 docker pull confluentinc/cp-zookeeper:7.5.0
 docker pull confluentinc/cp-kafka:7.5.0
 docker pull confluentinc/cp-kafka-connect:7.5.0
 docker build --pull=false -t tum-connect:local docker/connect
-
-# 5. Démarrer le profil ingestion et créer le topic traffic_events
 docker compose --profile ingestion up -d --no-build --pull never
-docker compose exec kafka kafka-topics \
-  --bootstrap-server localhost:29092 \
-  --create \
-  --if-not-exists \
-  --topic traffic_events \
-  --partitions 1 \
-  --replication-factor 1
+sleep 15
+docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --create --if-not-exists --topic traffic_events --partitions 1 --replication-factor 1
 
-# 6. Contrôle final : vérifier que tous les conteneurs tournent et que le topic existe
-docker compose ps
-docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --list
-
-# 7. Vérifier l'environnement, puis Spark -> MinIO
+# 6. Vérifications
 python scripts/preflight.py
-python -m unittest discover -s tests -t . -v    # 14 tests, après avoir placé le .xlsx (5.10)
+python -m unittest discover -s tests -t . -v
 python -m scripts.smoke_s3a
+
+# 7. Ingestion
+python -m ingestion.convert_mendeley
+python -m ingestion.audit_raw
+python -m ingestion.load_bronze
+python -m scripts.integration_test
+python -m ingestion.verify_bronze
 ```
