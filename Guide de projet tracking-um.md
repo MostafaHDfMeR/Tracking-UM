@@ -38,8 +38,9 @@ Quelques points ne collent pas avec les documents du cours, ou changent la faço
 5. La limite orientale de la bbox est `-7.38` et non `-7.45` : trois points GPS valides d'Echchallalate tombent entre les deux.
 6. Le classeur Mendeley ne se lit pas avec un simple `pd.read_excel`, ses unités sont mélangées et il n'a aucune date (4.2).
 7. Le code d'ingestion est sur la branche `ingestion`. Tant qu'elle n'est pas fusionnée, `main` ne contient que le set-up (5.3). Les données filtrées sont dans la release `data-v1` (4.3).
+8. Le jeu ne mesure pas une demande : les mêmes 440 trajets sont relevés chaque heure, donc le nombre d'observations d'une maille ne bouge pas de la semaine. On prédit la congestion, pas un volume (1.2).
 
-Où on en est : le test Spark vers MinIO, l'audit des données et le filtrage OSM passent sur machine. Le chargement Bronze complet, le test d'intégration et le connecteur S3 restent à confirmer. Mettez cette ligne à jour quand c'est fait.
+Où on en est (19/12) : Bronze est validé sur une de nos machines. Les 9 tables batch sont chargées, la table Kafka contient les 73 920 événements de la semaine sans doublon ni message illisible, et l'archive JSON de Connect compte 73 920 messages. Silver est validé aussi : 23 tests, `traffic_batch` et `traffic_speed` à 16 800 lignes chacune, identiques entre elles. Il reste Gold, le modèle et les tableaux de bord.
 
 ---
 
@@ -64,6 +65,8 @@ KPIs suivis :
 * taux de saturation par hexagone H3 ;
 * top 10 des zones critiques en temps réel ;
 * performance du modèle : RMSE et R².
+
+Le « volume de demande » de la question ne peut pas se calculer avec Mendeley : chaque trajet est relevé une fois par heure, donc `n_obs` reste fixe pour une maille. On prédit la congestion (TTI) et on le signale au prof.
 
 ### 1.3 RGPD et anonymisation spatiale
 
@@ -101,8 +104,10 @@ Airflow orchestre : contrôles qualité, jobs Spark, réentraînement
 ### 2.3 Les trois couches (Architecture Médaillon)
 
 * Bronze (`s3a://bronze/`) : données brutes, avec `ingestion_timestamp` et `source_system`. Tables Delta `mendeley/*`, `osm/*` et `kafka/traffic_events`, plus l'archive JSON `kafka_raw_json/` de Connect.
-* Silver (`s3a://silver/`) : validation bloquante Great Expectations, nettoyage, conversion des unités, déduplication, typage, suppression des identifiants, `h3_index` et `window_start`.
-* Gold (`s3a://gold/`) : grille `(h3_index, window_start)`. `gold_batch` et `gold_speed` sont séparées pour éviter les écritures Delta concurrentes, réunies par la vue `gold_cube`, avec une table de features pour le ML.
+* Silver (`s3a://silver/`) : deux tables de même schéma, `traffic_batch` (depuis `bronze/mendeley/traffic`) et `traffic_speed` (depuis `bronze/kafka/traffic_events`). Une ligne par `(h3_index, window_start)` avec `commune`, `n_obs`, `tti_mean`, `tti_max`, `travel_time_min_mean`, `distance_km_mean`, `speed_kmh_mean`, `source_system` et `processed_at`. Les unités, les doublons et les deux contrats Great Expectations passent avant l'écriture, et il ne reste ni numéro de point ni coordonnées.
+* Gold (`s3a://gold/`) : grille `(h3_index, window_start)`. `gold_batch` et `gold_speed` sont séparées pour éviter les écritures Delta concurrentes. Gold fait aussi la jointure OSM (longueur de voirie par type, arrêts), les lags et la table de features, avec la même fonction pour les deux branches. Comme batch et speed couvrent les mêmes fenêtres, `gold_cube` prend le batch et complète avec le speed là où il manque, sans `UNION ALL`.
+
+Choix faits pour Silver. La maille est celle du point de départ : chaque point GPS sert à la fois d'origine et de destination (440 = 22 communes × 20 paires), donc on couvre les mêmes 100 mailles qu'avec les deux extrémités, sans compter un trajet deux fois. Cinq mailles chevauchent deux communes, on garde la majoritaire. Les moyennes se calculent à partir de sommes, jamais en moyennant des moyennes. Le streaming (`silver_stream`) suit la table Bronze Kafka et recalcule tout à chaque lot : à 74 000 lignes c'est rapide, et un rejeu ne crée pas de doublon.
 
 ### 2.4 Couche de service (Postgres)
 
@@ -121,9 +126,11 @@ Pour les cartes Superset, on stocke le polygone GeoJSON de chaque hexagone (`h3.
 
 Le TTI vaut environ 2,3 même la nuit, donc `tti > 1` ne veut pas dire « saturé ». Pour le taux de saturation, comparer à la valeur habituelle du trajet ou de l'hexagone.
 
+`n_obs` vaut 4, 8 ou 12 selon la maille et ne change pas de la semaine : ce n'est ni une cible ni une feature de demande.
+
 ### 2.6 Qualité (Great Expectations)
 
-À l'entrée de Silver : schéma, pas de nulls sur les colonnes clés, points dans la bbox, TTI entre 0,9 et 10. Un échec bloque le passage en Silver.
+Deux contrats dans `quality/silver_suite.py`. À l'entrée : pas de nulls, points dans la bbox, vitesse entre 5 et 120 km/h (une règle d'unité oubliée donne une vitesse absurde), TTI entre 0,9 et 10, et pas de doublons qui se contredisent. À la sortie : colonnes figées, index H3 de résolution 8, clé `(h3_index, window_start)` unique, `n_obs` au moins égal à 1. Un échec lève `QualiteError` et rien n'est écrit. Les messages Kafka illisibles ne bloquent pas : ils restent en Bronze et ne montent pas.
 
 ### 2.7 Gouvernance
 
@@ -222,8 +229,8 @@ Dans les notes de la release, garder les deux crédits (Mendeley CC BY 4.0, et �
 ### 4.4 Pipeline par couche
 
 1. Bronze : chargement brut en Delta avec `ingestion_timestamp` et `source_system`.
-2. Silver : validation Great Expectations, nettoyage et conversion des unités, suppression des identifiants, `h3_index` (résolution 8) et `window_start`, puis enrichissement OSM (voir le point à trancher en section 7).
-3. Gold : agrégation `(h3_index, window_start)`, tables `gold_batch` et `gold_speed`, vue `gold_cube`, export Postgres et table de features.
+2. Silver : unités (`cleaning.py`), dédoublonnage, contrat d'entrée, H3 résolution 8 sur le point de départ, agrégation par `(h3_index, window_start)`, contrat de sortie.
+3. Gold : jointure OSM, lags et features, `gold_batch`, `gold_speed`, vue `gold_cube`, export Postgres.
 
 ---
 
@@ -700,7 +707,7 @@ Kafka affiche un `WARNING` à propos des `.` et `_` dans les noms de topics, on 
 
 #### Connecteur S3 Sink (archive JSON dans Bronze)
 
-Le Cahier des Charges demande Kafka Connect vers Bronze. Spark écrit déjà la table Delta, le connecteur ajoute une copie JSON brute. Pas encore testé sur nos machines.
+Le Cahier des Charges demande Kafka Connect vers Bronze. Spark écrit déjà la table Delta, le connecteur ajoute une copie JSON brute. Validé : après le rejeu de la semaine complète, l'archive contient les 73 920 messages.
 
 1. Depuis le navigateur Windows, télécharger le ZIP **10.6.x** sur https://www.confluent.io/hub/confluentinc/kafka-connect-s3
 2. L'extraire, reconstruire l'image et enregistrer le connecteur :
@@ -718,6 +725,8 @@ curl -s http://localhost:8083/connector-plugins | grep -q S3SinkConnector && ech
 curl -s -X POST -H "Content-Type: application/json" --data @config/connectors/s3-sink-bronze.json http://localhost:8083/connectors
 curl -s http://localhost:8083/connectors/s3-sink-bronze/status     # connecteur et tâche RUNNING
 ```
+
+Si le POST répond `409 ... already exists`, le connecteur est déjà enregistré : on regarde son statut, ou on le supprime avec `curl -s -X DELETE http://localhost:8083/connectors/s3-sink-bronze` puis on recommence.
 
 Les ZIP du plugin sont dans `.gitignore`, chacun refait cette étape chez lui.
 
@@ -806,30 +815,58 @@ python -m spark_jobs.stream_bronze      # terminal 1, Ctrl+C pour arrêter
 python -m ingestion.producer            # terminal 2, semaine complète
 ```
 
-Le producteur ajoute à la fin du topic. Si on rejoue, Bronze contient des doublons : c'est voulu, Silver dédoublonnera sur `event_id`.
+Le producteur ajoute à la fin du topic. Si on rejoue, Bronze contient des doublons : c'est voulu, Silver dédoublonne.
+
+Pour la démo, on remet le streaming à zéro (plus bas), on rejoue la semaine complète et on vide le topic avec `stream_bronze --once`. `verify_bronze` doit alors donner 73 920 lignes, 73 920 événements distincts, 73 920 offsets, 0 illisible, du 2026-01-05 00:00 au 2026-01-11 23:00.
 
 #### 4. Vérifier et tester
 
 ```bash
 python scripts/preflight.py                       # versions, fichiers, .env, ports
-python -m unittest discover -s tests -t . -v      # 14 tests, il faut le .xlsx mais pas Docker
+python -m unittest discover -s tests -t . -v      # 23 tests, environ 2 min, il faut le .xlsx mais pas Docker
 python -m scripts.integration_test                # stack démarrée, ajoute 1 760 messages
 python -m ingestion.verify_bronze
 ```
 
 On utilise `unittest`, `pytest` n'est pas dans `requirements.txt`. Dans `preflight`, un `FAIL` bloque et un `WARN` signale une étape pas encore faite. Le test d'intégration affiche des `PASS`, et un `SKIP` si le plugin S3 n'est pas installé. `verify_bronze` doit montrer `technical_nulls=0` partout et `unparsed` à 0 pour Kafka. `NOT READABLE` veut dire que la table n'a pas été chargée.
 
+Pour compter l'archive JSON de Connect (attendre une minute après l'enregistrement, les fichiers sont écrits toutes les 60 secondes) :
+
+```bash
+python - <<'EOF' 2>&1 | grep "archive JSON"
+from config import settings as s
+from spark_jobs.common.spark_session import get_spark
+spark = get_spark("archive-check")
+n = spark.read.option("recursiveFileLookup", "true").json(f"{s.BRONZE}/kafka_raw_json/{s.KAFKA_TOPIC}").count()
+print("archive JSON :", n, "messages")
+EOF
+```
+
 Remise à zéro du streaming avant une démo (arrêter `stream_bronze` d'abord) :
 
 ```bash
 curl -s -X DELETE http://localhost:8083/connectors/s3-sink-bronze      # si le connecteur est enregistré
 docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --delete --topic traffic_events
-docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc rm -r --force local/bronze/kafka local/bronze/_checkpoints local/bronze/kafka_raw_json'
+docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc rm -r --force local/bronze/kafka local/bronze/_checkpoints local/bronze/kafka_raw_json local/silver/_checkpoints'
 sleep 5
 docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --create --topic traffic_events --partitions 1 --replication-factor 1
 ```
 
-Puis réenregistrer le connecteur (5.8). Le topic, la table Kafka et le checkpoint se suppriment toujours ensemble.
+Ensuite on rejoue, on lance `stream_bronze --once`, on réenregistre le connecteur (5.8) et on relance Silver (point 5). Le topic, la table Kafka et leurs checkpoints se suppriment toujours ensemble.
+
+#### 5. Silver
+
+Bronze doit être chargé, en batch et depuis Kafka. Les deux tables Silver ont le même schéma :
+
+```bash
+python -m spark_jobs.silver_batch              # silver/traffic_batch : 16800 lignes
+python -m spark_jobs.silver_stream --once      # silver/traffic_speed, depuis bronze/kafka
+python -m scripts.verify_silver
+```
+
+`verify_silver` doit afficher, pour chaque table, 16 800 lignes, `n_obs` à 73 920, 100 mailles, 168 fenêtres, `colonnes=OK cle_unique=OK`, puis `16800 clés communes, 0 différentes`. La table speed ne couvre que ce qui est dans Kafka : avec deux heures rejouées, elle a 200 lignes. Sans `--once`, `silver_stream` tourne en continu et recalcule toutes les 30 secondes.
+
+Si un contrat Great Expectations échoue, `QualiteError` donne la règle, la colonne et le nombre de lignes en cause, et rien n'est écrit.
 
 ### 5.11 Premier démarrage des outils du bloc 3 (BI & Orchestration)
 
@@ -877,9 +914,9 @@ docker stats --no-stream                                           # RAM en dire
 |2, semaines 2 et 3 : analytics et ML|Silver|H3 res 8, jointure OSM, `gold_batch`, `gold_speed`, `gold_cube`, export Postgres, `GBTRegressor` + MLflow|Gold et modèle|
 |3, semaine 4 : orchestration et BI|Gold|DAGs Airflow, cartes H3 Superset, Grafana, comptes MinIO, RGPD|Chaîne automatisée et tableaux de bord|
 
-Le bloc 1 n'est pas fini avec Bronze : Silver et Great Expectations restent à écrire. En attendant, le bloc 2 peut explorer `data/raw/mendeley/parquet/traffic.parquet` en appliquant `cleaning.py`.
+Le bloc 1 est terminé : Bronze et Silver sont validés. Le bloc 2 part de `s3a://silver/traffic_batch` et `s3a://silver/traffic_speed`, qui ont le même schéma (2.3).
 
-À trancher ensemble : la jointure OSM apparaît à la fois dans Silver (2.3, 4.4) et dans le bloc 2. Proposition : Silver fait les unités, H3 et la qualité, et le bloc 2 fait la jointure en construisant Gold. Reste aussi à décider si un trajet est rattaché à l'hexagone d'origine ou aux deux extrémités.
+Décisions prises pour Silver : un trajet est rattaché à la maille de départ, la jointure OSM se fait au début de Gold, et `n_obs` ne mesure pas une demande. Pour le bloc 2, `gold_cube` prend le batch et complète avec le speed là où le batch manque, parce que les deux couvrent les mêmes fenêtres.
 
 ---
 
@@ -909,6 +946,12 @@ Le bloc 1 n'est pas fini avec Bronze : Silver et Great Expectations restent à �
 |`plugin absent` ou connecteur introuvable|ZIP non extrait ou image pas reconstruite|Refaire les commandes du connecteur (5.8)|
 |Tâche du connecteur `FAILED`|Erreur S3 ou de conversion|`docker compose logs --tail 80 kafka-connect`|
 |`WARNING` Kafka sur les métriques (`.` ou `_`)|Message standard|Rien à faire|
+|`unzip: cannot find or open , .zip or .ZIP`|La variable `ZIP` est vide : le fichier n'est pas dans Téléchargements|`echo "$ZIP"` avant `unzip`, sinon `find /mnt/c/Users -maxdepth 4 -iname 'nom*.zip'`|
+|`409 Connector s3-sink-bronze already exists`|Connecteur déjà enregistré|Regarder son statut, ou le supprimer (`curl -s -X DELETE .../connectors/s3-sink-bronze`) puis recommencer|
+|`QualiteError : Contrat 'silver_entree' refusé`|Des données sortent du contrat|Lire la ligne `expect_...` : colonne et nombre de lignes en cause. Rien n'a été écrit en Silver|
+|`Topic ... is marked for deletion`|La suppression n'est pas finie|Attendre quelques secondes et relancer la création|
+|`silver_stream` plante après une remise à zéro de Bronze|Checkpoint Silver périmé|Supprimer `silver/_checkpoints` (inclus dans la remise à zéro, 5.10)|
+|`WARN CacheManager: Asked to cache already cached data`|Cache posé deux fois, par nous et par Great Expectations|Rien à faire|
 |Conteneur tué (code `137`)|Plus de RAM|`docker stats`, un profil à la fois, `SPARK_DRIVER_MEMORY=1g`|
 
 ---
@@ -965,4 +1008,9 @@ python -m ingestion.audit_raw
 python -m ingestion.load_bronze
 python -m scripts.integration_test
 python -m ingestion.verify_bronze
+
+# 8. Silver (speed ne couvre que ce qui est dans Kafka : rejouer la semaine complète avant, voir 5.10)
+python -m spark_jobs.silver_batch
+python -m spark_jobs.silver_stream --once
+python -m scripts.verify_silver
 ```

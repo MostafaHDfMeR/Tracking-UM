@@ -16,6 +16,7 @@ S3_ENDPOINT = env("S3_ENDPOINT", "http://localhost:9000")
 S3_USER = env("MINIO_ROOT_USER")
 S3_PASSWORD = env("MINIO_ROOT_PASSWORD")
 BRONZE = env("BRONZE_PATH", "s3a://bronze")
+SILVER = env("SILVER_PATH", "s3a://silver")
 
 KAFKA_BOOTSTRAP = env("KAFKA_BOOTSTRAP", "localhost:9092")
 KAFKA_TOPIC = env("KAFKA_TOPIC", "traffic_events")

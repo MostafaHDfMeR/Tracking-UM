@@ -1,4 +1,6 @@
 """The Bronze parsing transform on local Spark: no Kafka, MinIO or JARs needed."""
+import os
+import sys
 import unittest
 from datetime import datetime
 from pyspark.sql import SparkSession
@@ -7,6 +9,7 @@ from spark_jobs.stream_bronze import to_bronze
 class Transform(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        os.environ.setdefault("PYSPARK_PYTHON", sys.executable)  # même Python côté workers
         cls.spark = (SparkSession.builder.master("local[1]")
                      .config("spark.sql.session.timeZone", "UTC").getOrCreate())
 
