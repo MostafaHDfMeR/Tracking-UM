@@ -39,8 +39,9 @@ Quelques points ne collent pas avec les documents du cours, ou changent la faço
 6. Le classeur Mendeley ne se lit pas avec un simple `pd.read_excel`, ses unités sont mélangées et il n'a aucune date (4.2).
 7. Le code d'ingestion est sur la branche `ingestion`. Tant qu'elle n'est pas fusionnée, `main` ne contient que le set-up (5.3). Les données filtrées sont dans la release `data-v1` (4.3).
 8. Le jeu ne mesure pas une demande : les mêmes 440 trajets sont relevés chaque heure, donc le nombre d'observations d'une maille ne bouge pas de la semaine. On prédit la congestion, pas un volume (1.2).
+9. MLflow 2.12.1 ne démarre pas avec SQLAlchemy 2.1 et importe `pkg_resources`, retiré des versions récentes de setuptools. `requirements.txt`, `requirements.lock.txt` et `docker/mlflow/Dockerfile` bornent les deux (`sqlalchemy<2.1`, `setuptools<81`). Ne pas retirer ces bornes.
 
-Où on en est (19/12) : Bronze est validé sur une de nos machines. Les 9 tables batch sont chargées, la table Kafka contient les 73 920 événements de la semaine sans doublon ni message illisible, et l'archive JSON de Connect compte 73 920 messages. Silver est validé aussi : 23 tests, `traffic_batch` et `traffic_speed` à 16 800 lignes chacune, identiques entre elles. Il reste Gold, le modèle et les tableaux de bord.
+Où on en est (22/12) : Bronze est validé sur une de nos machines. Les 8 tables batch sont chargées, la table Kafka contient les 73 920 événements de la semaine sans doublon ni message illisible, et l'archive JSON de Connect compte 73 920 messages. Silver est validé aussi : `traffic_batch` et `traffic_speed` à 16 800 lignes chacune, identiques entre elles. Les 24 tests passent. Il reste Gold, le modèle et les tableaux de bord. Le bloc 2 commence à la section 7.1.
 
 ---
 
@@ -122,7 +123,7 @@ Pour les cartes Superset, on stocke le polygone GeoJSON de chaque hexagone (`h3.
 * Features : heure, jour, week-end, lags, moyenne glissante, densité routière OSM, nombre d'arrêts, commune.
 * Découpage strictement temporel (lundi à samedi en train, dimanche en test), jamais aléatoire.
 
-À savoir avant d'entraîner : reprendre simplement la valeur de l'heure précédente donne déjà R² 0,83 (RMSE 0,24) sur le dimanche. Le GBT doit faire mieux que ça. La trajectoire explique 77 % de la variance du TTI, l'heure seulement 2 %. Ces chiffres sont mesurés par trajectoire, ils bougeront après l'agrégation H3.
+À savoir avant d'entraîner : reprendre simplement la valeur de l'heure précédente donne déjà R² 0,83 (RMSE 0,24) sur le dimanche. Le GBT doit faire mieux que ça. La trajectoire explique 77 % de la variance du TTI, l'heure seulement 2 %. Ces chiffres sont mesurés par trajectoire. Après l'agrégation H3, la référence est plus haute : R² 0,88 (7.2).
 
 Le TTI vaut environ 2,3 même la nuit, donc `tti > 1` ne veut pas dire « saturé ». Pour le taux de saturation, comparer à la valeur habituelle du trajet ou de l'hexagone.
 
@@ -163,6 +164,8 @@ Deux contrats dans `quality/silver_suite.py`. À l'entrée : pas de nulls, point
 |MinIO|compilé depuis les sources|Stockage S3 local|
 |Great Expectations|lock file|Qualité avant Silver|
 |MLflow|2.12.1|Suivi des runs ML|
+|SQLAlchemy|< 2.1|Base de MLflow (2.1 le fait planter)|
+|setuptools|< 81|Fournit `pkg_resources` à MLflow|
 |PostgreSQL|16|Base BI et métadonnées Airflow|
 |Apache Airflow|2.10.5|Orchestration|
 |Apache Superset|4.1.1|Tableaux de bord et cartes H3|
@@ -282,10 +285,8 @@ WSL2 régénère `/etc/resolv.conf` avec `10.255.255.254` et Docker télécharge
 1. **Dans Ubuntu (WSL2) :**
 ```bash
 # Empêcher WSL de réécrire resolv.conf
-sudo tee /etc/wsl.conf > /dev/null << 'EOF'
-[network]
-generateResolvConf = false
-EOF
+# Ajouter sans écraser : le fichier peut déjà contenir systemd=true
+grep -q generateResolvConf /etc/wsl.conf 2>/dev/null || printf '\n[network]\ngenerateResolvConf = false\n' | sudo tee -a /etc/wsl.conf
 
 sudo rm -f /etc/resolv.conf
 sudo tee /etc/resolv.conf > /dev/null << 'EOF'
@@ -388,10 +389,10 @@ Qui travaille sur quelle branche :
 |`BI`|`ML`|Bloc 3 : Airflow, Superset, Grafana|
 
 ```bash
-# Membre ML, la première fois
+# Membre ML, la première fois (la branche existe déjà sur GitHub)
 git fetch origin
-git switch -c ML origin/ingestion
-git push -u origin ML
+git switch ML
+git pull --no-rebase origin ingestion
 
 # Membre ML, pour récupérer les nouveautés d'ingestion (après avoir commité son travail)
 git switch ML
@@ -438,6 +439,11 @@ python -c "import h3; print(h3.geo_to_h3(33.5731, -7.5898, 8))"
 
 Il faut réactiver le venv (`source .venv/bin/activate`) dans chaque nouveau terminal.
 
+Un venv créé avant le 22/12 peut contenir SQLAlchemy 2.1. Après le `git pull`, relancer `pip install -r requirements.txt`, puis vérifier :
+```bash
+pip list 2>/dev/null | grep -iE '^(sqlalchemy|setuptools) '   # SQLAlchemy 2.0.x, setuptools < 81
+```
+
 ### 5.5 VS Code
 
 Depuis **Ubuntu (WSL2)**, dans `~/projets/Tracking-UM` :
@@ -482,7 +488,7 @@ EOF
 ```bash
 cat > docker/mlflow/Dockerfile << 'EOF'
 FROM python:3.11-slim
-RUN pip install --no-cache-dir "numpy<2" "pandas<2.3" mlflow==2.12.1
+RUN pip install --no-cache-dir "numpy<2" "pandas<2.3" mlflow==2.12.1 "sqlalchemy<2.1" "setuptools<81"
 EOF
 ```
 
@@ -823,7 +829,7 @@ Pour la démo, on remet le streaming à zéro (plus bas), on rejoue la semaine c
 
 ```bash
 python scripts/preflight.py                       # versions, fichiers, .env, ports
-python -m unittest discover -s tests -t . -v      # 23 tests, environ 2 min, il faut le .xlsx mais pas Docker
+python -m unittest discover -s tests -t . -v      # 24 tests, environ 2 min, il faut le .xlsx mais pas Docker
 python -m scripts.integration_test                # stack démarrée, ajoute 1 760 messages
 python -m ingestion.verify_bronze
 ```
@@ -867,6 +873,33 @@ python -m scripts.verify_silver
 `verify_silver` doit afficher, pour chaque table, 16 800 lignes, `n_obs` à 73 920, 100 mailles, 168 fenêtres, `colonnes=OK cle_unique=OK`, puis `16800 clés communes, 0 différentes`. La table speed ne couvre que ce qui est dans Kafka : avec deux heures rejouées, elle a 200 lignes. Sans `--once`, `silver_stream` tourne en continu et recalcule toutes les 30 secondes.
 
 Si un contrat Great Expectations échoue, `QualiteError` donne la règle, la colonne et le nombre de lignes en cause, et rien n'est écrit.
+
+#### 6. Recevoir Silver d'un coéquipier (facultatif)
+
+Silver se reconstruit avec les points 1 à 5, et la release `data-v1` ne la contient pas. Ce transfert ne sert que si la reconstruction échoue ou s'il faut exactement les mêmes tables.
+
+Chez celui qui envoie :
+```bash
+docker compose up -d minio
+docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && rm -rf /tmp/silver_export && mc mirror local/silver/traffic_batch /tmp/silver_export/traffic_batch && mc mirror local/silver/traffic_speed /tmp/silver_export/traffic_speed'
+rm -rf data/silver_export
+docker compose cp minio:/tmp/silver_export data/silver_export
+tar -czf data/silver_handoff.tgz -C data/silver_export .
+sha256sum data/silver_handoff.tgz
+```
+
+Chez celui qui reçoit, l'archive posée dans `data/` et les buckets créés (5.7). La dernière commande remplace ses tables Silver locales :
+```bash
+sha256sum data/silver_handoff.tgz          # comparer avec l'empreinte envoyée
+rm -rf data/silver_import && mkdir -p data/silver_import
+tar -xzf data/silver_handoff.tgz -C data/silver_import
+ls data/silver_import/traffic_batch/_delta_log data/silver_import/traffic_speed/_delta_log
+docker compose exec minio rm -rf /tmp/silver_import
+docker compose cp data/silver_import minio:/tmp/silver_import
+docker compose exec minio sh -c 'mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; mc rm -r --force local/silver/traffic_batch local/silver/traffic_speed; mc mirror /tmp/silver_import local/silver'
+python -m scripts.verify_silver
+```
+Si un `_delta_log` manque, s'arrêter avant les trois commandes `docker` et redemander l'archive.
 
 ### 5.11 Premier démarrage des outils du bloc 3 (BI & Orchestration)
 
@@ -918,6 +951,64 @@ Le bloc 1 est terminé : Bronze et Silver sont validés. Le bloc 2 part de `s3a:
 
 Décisions prises pour Silver : un trajet est rattaché à la maille de départ, la jointure OSM se fait au début de Gold, et `n_obs` ne mesure pas une demande. Pour le bloc 2, `gold_cube` prend le batch et complète avec le speed là où le batch manque, parce que les deux couvrent les mêmes fenêtres.
 
+### 7.1 Prise en main du bloc 2
+
+Terminal : **Ubuntu (WSL2)**, venv activé, racine du dépôt, branche `ML` (5.3).
+
+1. Installer l'environnement (5.1 à 5.5).
+2. Récupérer les données `data-v1` (4.3), puis `python -m ingestion.convert_mendeley` et `python -m ingestion.audit_raw`.
+3. Construire MinIO et créer les buckets (5.6 et 5.7).
+4. Reconstruire Silver batch, sans Kafka :
+```bash
+python -m ingestion.load_bronze
+python -m spark_jobs.silver_batch       # 16800 lignes
+python -m scripts.verify_silver         # traffic_speed NOT READABLE tant que le flux n'est pas rejoué
+```
+5. Pour `gold_speed`, rejouer la semaine (topic créé comme en 5.8, Kafka Connect inutile) :
+```bash
+docker pull confluentinc/cp-zookeeper:7.5.0
+docker pull confluentinc/cp-kafka:7.5.0
+docker compose up -d zookeeper kafka
+sleep 20
+docker compose exec kafka kafka-topics --bootstrap-server localhost:29092 --create --if-not-exists --topic traffic_events --partitions 1 --replication-factor 1
+python -m ingestion.producer --speed 0       # sent=73920
+python -m spark_jobs.stream_bronze --once
+python -m spark_jobs.silver_stream --once
+python -m scripts.verify_silver              # 16800 clés communes, 0 différentes
+docker compose stop kafka zookeeper
+```
+6. Démarrer MLflow et Postgres :
+```bash
+docker pull postgres:16-alpine
+docker compose build mlflow
+docker compose --profile ml up -d
+curl -s http://localhost:5000/health     # OK
+```
+7. Vérifier que le client écrit bien dans le serveur :
+```bash
+python - <<'EOF'
+from config import settings as s      # charge .env avant MLflow
+import mlflow
+mlflow.set_experiment("tum-smoke")
+with mlflow.start_run():
+    mlflow.log_metric("ok", 1)
+print(mlflow.get_tracking_uri())      # http://localhost:5000
+EOF
+```
+
+Pour Gold : jointure OSM (longueur de voirie par hexagone et par `fclass`, en mètres avec EPSG:32629, arrêts, vitesse par défaut si `maxspeed = 0`), lags et moyenne glissante sur le passé seulement, cible `tti_mean` à t+1. La fonction commune aux deux branches va dans `spark_jobs/common/`.
+
+### 7.2 Références à battre
+
+Mesurées le 22/12 sur `traffic_batch`, en testant sur le dimanche (2 400 lignes) :
+
+|Prédiction naïve|RMSE|R²|
+|-|-|-|
+|TTI de l'heure précédente|0,151|0,884|
+|TTI de la même heure la veille|0,303|0,529|
+
+Les logger dans MLflow à côté du `GBTRegressor`. Avec un entraînement du lundi au samedi, le modèle n'a jamais vu de dimanche. Les hyperparamètres se règlent sur une partie de l'entraînement, pas sur le dimanche.
+
 ---
 
 ## 8. Dépannage
@@ -953,6 +1044,10 @@ Décisions prises pour Silver : un trajet est rattaché à la maille de départ,
 |`silver_stream` plante après une remise à zéro de Bronze|Checkpoint Silver périmé|Supprimer `silver/_checkpoints` (inclus dans la remise à zéro, 5.10)|
 |`WARN CacheManager: Asked to cache already cached data`|Cache posé deux fois, par nous et par Great Expectations|Rien à faire|
 |Conteneur tué (code `137`)|Plus de RAM|`docker stats`, un profil à la fois, `SPARK_DRIVER_MEMORY=1g`|
+|MLflow redémarre ou s'arrête avec `ImportError: cannot import name 'FallbackAsyncAdaptedQueuePool'`|SQLAlchemy 2.1|`git pull` pour récupérer le Dockerfile borné, puis `docker compose build mlflow` et `docker compose --profile ml up -d`|
+|`ModuleNotFoundError: No module named 'pkg_resources'`|setuptools trop récent|`pip install "setuptools<81"` (venv), ou reconstruire l'image|
+|`No FileSystem for scheme "mlflow-artifacts"` pendant `mlflow.spark.log_model`|Spark tente l'écriture directe avant que MLflow passe par le serveur|Sans effet si le modèle apparaît dans le run|
+|`_delta_log` absent ou `is not a Delta table`|Copie de table incomplète|Reconstruire Silver (7.1) ou redemander l'archive (5.10)|
 
 ---
 
