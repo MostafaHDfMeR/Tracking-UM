@@ -108,12 +108,22 @@ services:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WORKER_TIMEOUT: "180"
+
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
       S3_ENDPOINT: http://minio:9000
       KAFKA_BOOTSTRAP: kafka:29092
       MLFLOW_TRACKING_URI: http://mlflow:5000
       POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+      SPARK_DRIVER_MEMORY: 768m
+      SPARK_MASTER: local[1]
+
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./:/opt/project

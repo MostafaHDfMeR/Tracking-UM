@@ -4,7 +4,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
-load_dotenv(ROOT / ".env")
+ENV_FILE = ROOT / ".env"
+
+# Charger .env uniquement si le processus a le droit de le lire.
+# Dans Docker, les variables sont injectées par Compose.
+if ENV_FILE.is_file() and os.access(ENV_FILE, os.R_OK):
+    load_dotenv(ENV_FILE, override=False)
 
 def env(name, default=None):
     value = os.getenv(name) or default
@@ -17,6 +22,21 @@ S3_USER = env("MINIO_ROOT_USER")
 S3_PASSWORD = env("MINIO_ROOT_PASSWORD")
 BRONZE = env("BRONZE_PATH", "s3a://bronze")
 SILVER = env("SILVER_PATH", "s3a://silver")
+GOLD = env("GOLD_PATH", "s3a://gold")
+MLFLOW_TRACKING_URI = env("MLFLOW_TRACKING_URI", "http://localhost:5000")
+
+# PostgreSQL : base de restitution analytique
+POSTGRES_HOST = env("POSTGRES_HOST", "localhost")
+POSTGRES_PORT = env("POSTGRES_PORT", "5432")
+POSTGRES_DB = env("POSTGRES_DB", "serving")
+POSTGRES_USER = env("POSTGRES_USER")
+POSTGRES_PASSWORD = env("POSTGRES_PASSWORD")
+POSTGRES_SCHEMA = env("POSTGRES_SCHEMA", "analytics")
+
+POSTGRES_JDBC_URL = (
+    f"jdbc:postgresql://{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
+)
+
 
 KAFKA_BOOTSTRAP = env("KAFKA_BOOTSTRAP", "localhost:9092")
 KAFKA_TOPIC = env("KAFKA_TOPIC", "traffic_events")
