@@ -486,10 +486,24 @@ EOF
 
 `docker/mlflow/Dockerfile` :
 ```bash
+mkdir -p docker/mlflow/wheels && touch docker/mlflow/wheels/.gitkeep
 cat > docker/mlflow/Dockerfile << 'EOF'
 FROM python:3.11-slim
-RUN pip install --no-cache-dir "numpy<2" "pandas<2.3" mlflow==2.12.1 "sqlalchemy<2.1" "setuptools<81"
+# wheels/ est vide sur Git. Si pip coupe pendant le build (réseau instable), on télécharge
+# les paquets sur l'hôte dans ce dossier et le build les prend sans aller sur PyPI.
+COPY wheels/ /tmp/wheels/
+# sqlalchemy 2.1 et setuptools 82 cassent le démarrage de MLflow 2.12.1
+RUN if ls /tmp/wheels/*.whl >/dev/null 2>&1; then OPTS="--no-index --find-links=/tmp/wheels"; fi \
+    && pip install --no-cache-dir $OPTS "numpy<2" "pandas<2.3" mlflow==2.12.1 "sqlalchemy<2.1" "setuptools<81" \
+    && rm -rf /tmp/wheels
 EOF
+```
+
+Si `docker compose build mlflow` coupe sur le réseau (`ReadTimeoutError`), on télécharge les paquets depuis le venv, puis on relance le build. Ils restent hors de Git.
+
+```bash
+pip download -d docker/mlflow/wheels --only-binary=:all: "numpy<2" "pandas<2.3" mlflow==2.12.1 "sqlalchemy<2.1" "setuptools<81"
+docker compose build mlflow
 ```
 
 `docker/airflow/Dockerfile` :
@@ -745,6 +759,8 @@ La session Spark est définie une seule fois, dans `spark_jobs/common/spark_sess
 * `com.amazonaws:aws-java-sdk-bundle:1.12.262`
 * `org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1`
 * `org.postgresql:postgresql:42.7.3`
+
+`get_spark()` force aussi la JVM en UTC. Le JDBC convertit les dates avec le fuseau de la JVM : sur un PC à l'heure de Casablanca, un export écrivait tout avec +1 h dans Postgres. Les scripts qui écrivent dans Postgres passent donc par `get_spark()`.
 
 Test de fumée (MinIO démarré, venv activé) :
 ```bash
@@ -1046,6 +1062,9 @@ Les logger dans MLflow à côté du `GBTRegressor`. Avec un entraînement du lun
 |Conteneur tué (code `137`)|Plus de RAM|`docker stats`, un profil à la fois, `SPARK_DRIVER_MEMORY=1g`|
 |MLflow redémarre ou s'arrête avec `ImportError: cannot import name 'FallbackAsyncAdaptedQueuePool'`|SQLAlchemy 2.1|`git pull` pour récupérer le Dockerfile borné, puis `docker compose build mlflow` et `docker compose --profile ml up -d`|
 |`ModuleNotFoundError: No module named 'pkg_resources'`|setuptools trop récent|`pip install "setuptools<81"` (venv), ou reconstruire l'image|
+|`"/wheels": not found` au build MLflow|Ancien Dockerfile du 22/12|`git pull`, puis `docker compose build mlflow`|
+|Build MLflow coupé (`ReadTimeoutError`)|Réseau instable|Télécharger les paquets dans `docker/mlflow/wheels/` (5.6)|
+|Dates décalées d'une heure dans Postgres|JVM à l'heure de Casablanca|Récupérer `spark_session.py`, puis relancer l'export|
 |`No FileSystem for scheme "mlflow-artifacts"` pendant `mlflow.spark.log_model`|Spark tente l'écriture directe avant que MLflow passe par le serveur|Sans effet si le modèle apparaît dans le run|
 |`_delta_log` absent ou `is not a Delta table`|Copie de table incomplète|Reconstruire Silver (7.1) ou redemander l'archive (5.10)|
 
