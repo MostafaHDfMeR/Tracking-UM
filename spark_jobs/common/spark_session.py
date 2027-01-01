@@ -19,6 +19,10 @@ def get_spark(app_name="tracking-um"):
         .config("spark.driver.memory", s.SPARK_DRIVER_MEMORY)
         .config("spark.sql.shuffle.partitions", "4")
         .config("spark.sql.session.timeZone", "UTC")
+        # Le JDBC convertit les dates avec le fuseau de la JVM : sans ça, un export lancé
+        # sur un PC à l'heure de Casablanca écrit tout avec +1 h dans Postgres
+        .config("spark.driver.extraJavaOptions", "-Duser.timezone=UTC")
+        .config("spark.executor.extraJavaOptions", "-Duser.timezone=UTC")
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
         .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
         .config("spark.hadoop.fs.s3a.endpoint", s.S3_ENDPOINT)

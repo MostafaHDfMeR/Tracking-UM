@@ -12,3 +12,6 @@ great-expectations
 mlflow==2.12.1
 python-dotenv
 ipykernel
+# MLflow 2.12.1 ne démarre pas avec SQLAlchemy 2.1 et importe pkg_resources (retiré de setuptools 82)
+sqlalchemy<2.1
+setuptools<81

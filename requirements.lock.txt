@@ -28,6 +28,7 @@ graphene==3.4.3
 graphql-core==3.2.14
 graphql-relay==3.2.0
 great_expectations==1.25.0
+greenlet==3.5.6
 gunicorn==21.2.0
 h3==3.7.7
 idna==3.21
@@ -90,10 +91,11 @@ rpds-py==2026.9.1
 ruamel.yaml==0.19.1
 scikit-learn==1.9.1
 scipy==1.17.1
+setuptools==79.0.1
 shapely==2.2.0
 six==1.17.0
 smmap==5.0.3
-SQLAlchemy==2.1.10
+SQLAlchemy==2.0.59
 sqlparse==0.6.1
 stack-data==0.6.3
 threadpoolctl==3.8.0

@@ -13,3 +13,7 @@ docker/connect/plugins/*
 docker/connect/plugins/*
 !docker/connect/plugins/.gitkeep
 *:Zone.Identifier
+
+# paquets téléchargés à la main quand le build MLflow coupe
+docker/mlflow/wheels/*
+!docker/mlflow/wheels/.gitkeep
