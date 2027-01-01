@@ -5,17 +5,14 @@ from spark_jobs.common.gold import enrichir_gold
 from spark_jobs.common.spark_session import get_spark
 
 
-OSM_FEATURES_PATH = s.ROOT / "data/processed/gold/osm_features.parquet"
-
-
-def run(spark, silver=s.SILVER, gold=s.GOLD):
+def run(spark, fmt="delta", silver=s.SILVER, gold=s.GOLD):
     # 1. Lire les données Silver issues du flux vitesse.
-    source = spark.read.format("delta").load(
+    source = spark.read.format(fmt).load(
         f"{silver}/traffic_speed"
     )
 
     # 2. Lire les caractéristiques spatiales OSM.
-    osm_features = spark.read.parquet(str(OSM_FEATURES_PATH))
+    osm_features = spark.read.format(fmt).load(f"{gold}/osm_features")  # build_osm_features
 
     # 3. Appliquer exactement les mêmes enrichissements que Gold batch.
     gold_df = enrichir_gold(source, osm_features)
@@ -25,7 +22,7 @@ def run(spark, silver=s.SILVER, gold=s.GOLD):
 
     (
         gold_df.write
-        .format("delta")
+        .format(fmt)
         .mode("overwrite")
         .option("overwriteSchema", "true")
         .save(destination)

@@ -15,3 +15,6 @@ ipykernel
 # MLflow 2.12.1 ne démarre pas avec SQLAlchemy 2.1 et importe pkg_resources (retiré de setuptools 82)
 sqlalchemy<2.1
 setuptools<81
+# exécuter le notebook d'entraînement dans Airflow, publier vers Postgres
+nbconvert
+psycopg2-binary

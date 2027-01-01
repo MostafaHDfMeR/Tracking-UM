@@ -43,6 +43,16 @@ with DAG(
         do_xcom_push=False,
     )
 
+    build_osm_features = BashOperator(
+        task_id="build_osm_features",
+        bash_command=f"{PYTHON} -m spark_jobs.build_osm_features",
+        cwd=PROJECT_DIR,
+        env=COMMON_ENV,
+        append_env=True,
+        execution_timeout=timedelta(hours=2),
+        do_xcom_push=False,
+    )
+
     gold_batch = BashOperator(
         task_id="gold_batch",
         bash_command=f"{PYTHON} -m spark_jobs.gold_batch",
@@ -75,7 +85,20 @@ with DAG(
 
     train_tti = BashOperator(
         task_id="train_tti",
-        bash_command=f"{PYTHON} -m spark_jobs.train_tti",
+        bash_command=(
+            f"{PYTHON} -m nbconvert --to notebook --execute notebooks/train_tti.ipynb "
+            "--ExecutePreprocessor.timeout=3600 --output-dir /tmp --output train_tti_execute"
+        ),
+        cwd=PROJECT_DIR,
+        env=COMMON_ENV,
+        append_env=True,
+        execution_timeout=timedelta(hours=2),
+        do_xcom_push=False,
+    )
+
+    score_tti = BashOperator(
+        task_id="score_tti",
+        bash_command=f"{PYTHON} -m spark_jobs.score_tti",
         cwd=PROJECT_DIR,
         env=COMMON_ENV,
         append_env=True,
@@ -93,5 +116,15 @@ with DAG(
         do_xcom_push=False,
     )
 
-    silver_batch >> gold_batch >> gold_speed >> gold_cube
-    gold_cube >> train_tti >> export_postgres
+    publish_postgres = BashOperator(
+        task_id="publish_postgres",
+        bash_command=f"{PYTHON} -m spark_jobs.publish_postgres",
+        cwd=PROJECT_DIR,
+        env=COMMON_ENV,
+        append_env=True,
+        execution_timeout=timedelta(hours=2),
+        do_xcom_push=False,
+    )
+
+    silver_batch >> build_osm_features >> gold_batch >> gold_speed >> gold_cube
+    gold_cube >> train_tti >> score_tti >> export_postgres >> publish_postgres

@@ -1,5 +1,6 @@
 """Single source of configuration: everything comes from .env, with safe defaults."""
 import os
+from datetime import date, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -29,8 +30,9 @@ MLFLOW_TRACKING_URI = env("MLFLOW_TRACKING_URI", "http://localhost:5000")
 POSTGRES_HOST = env("POSTGRES_HOST", "localhost")
 POSTGRES_PORT = env("POSTGRES_PORT", "5432")
 POSTGRES_DB = env("POSTGRES_DB", "serving")
-POSTGRES_USER = env("POSTGRES_USER")
-POSTGRES_PASSWORD = env("POSTGRES_PASSWORD")
+# exigés seulement par l'export et la publication (spark_jobs/common/postgres.py)
+POSTGRES_USER = os.getenv("POSTGRES_USER")
+POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD")
 POSTGRES_SCHEMA = env("POSTGRES_SCHEMA", "analytics")
 
 POSTGRES_JDBC_URL = (
@@ -49,6 +51,8 @@ H3_RESOLUTION = int(env("H3_RESOLUTION", "8"))
 WINDOW_MINUTES = int(env("WINDOW_MINUTES", "60"))
 REPLAY_SPEED = float(env("REPLAY_SPEED", "3600"))   # simulated seconds per real second
 REFERENCE_MONDAY = env("REFERENCE_MONDAY", "2026-01-05")  # the dataset has no dates
+# dimanche de la semaine : le modèle ne le voit jamais, il sert de test
+TEST_START = (date.fromisoformat(REFERENCE_MONDAY) + timedelta(days=6)).isoformat()
 
 # lon_min, lat_min, lon_max, lat_max
 BBOX = tuple(float(v) for v in env("CASA_BBOX", "-7.75,33.45,-7.38,33.65").split(","))

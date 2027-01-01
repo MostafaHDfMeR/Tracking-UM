@@ -7,6 +7,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
 from config import settings as s
+from spark_jobs.common.postgres import creer_schema
 from spark_jobs.common.spark_session import get_spark
 
 
@@ -49,8 +50,8 @@ def ecrire_staging(dataframe, table):
         .format("jdbc")
         .option("url", s.POSTGRES_JDBC_URL)
         .option("dbtable", f"{s.POSTGRES_SCHEMA}.{table}")
-        .option("user", s.POSTGRES_USER)
-        .option("password", s.POSTGRES_PASSWORD)
+        .option("user", s.env("POSTGRES_USER"))
+        .option("password", s.env("POSTGRES_PASSWORD"))
         .option("driver", "org.postgresql.Driver")
         .option("batchsize", "1000")
         .mode("overwrite")
@@ -60,6 +61,11 @@ def ecrire_staging(dataframe, table):
     print(f"Table staging écrite : {table}")
 
 
+def moyenne_ponderee(colonne):
+    # pondérée par n_obs : une ligne qui résume 10 trajets compte plus qu'une ligne d'un seul
+    return F.sum(F.col(colonne) * F.col("n_obs")) / F.sum("n_obs")
+
+
 def construire_top_zones(gold, geometries):
     """Classe les cellules selon leur TTI moyen."""
 
@@ -67,9 +73,9 @@ def construire_top_zones(gold, geometries):
         gold
         .groupBy("h3_index", "commune")
         .agg(
-            F.avg("tti_mean").alias("avg_tti"),
+            moyenne_ponderee("tti_mean").alias("avg_tti"),
             F.max("tti_max").alias("max_tti"),
-            F.avg("speed_kmh_mean").alias("avg_speed_kmh"),
+            moyenne_ponderee("speed_kmh_mean").alias("avg_speed_kmh"),
             F.avg("road_density_km_per_km2").alias(
                 "road_density_km_per_km2"
             ),
@@ -96,9 +102,9 @@ def construire_realtime_metrics(gold):
         .groupBy("window_start")
         .agg(
             F.countDistinct("h3_index").alias("cells_observed"),
-            F.avg("tti_mean").alias("avg_tti"),
-            F.max("tti_mean").alias("max_tti"),
-            F.avg("speed_kmh_mean").alias("avg_speed_kmh"),
+            moyenne_ponderee("tti_mean").alias("avg_tti"),
+            F.max("tti_max").alias("max_tti"),
+            moyenne_ponderee("speed_kmh_mean").alias("avg_speed_kmh"),
             F.sum("n_obs").alias("total_observations"),
         )
         .withColumn(
@@ -109,33 +115,39 @@ def construire_realtime_metrics(gold):
     )
 
 
-def run(spark):
-    gold = spark.read.format("delta").load(
-        f"{s.GOLD}/gold_cube"
+def run(spark, fmt="delta", gold=s.GOLD):
+    cube = spark.read.format(fmt).load(
+        f"{gold}/gold_cube"
     )
+    predictions = spark.read.format(fmt).load(f"{gold}/predictions_tti")  # score_tti
+    agregats = spark.read.format(fmt).load(f"{gold}/cube_trafic")
 
     print("=== PRÉPARATION DES EXPORTS ===")
-    print("Gold :", gold.count(), "lignes")
+    print("Gold :", cube.count(), "lignes")
 
-    geometries = construire_geometries(spark, gold)
+    geometries = construire_geometries(spark, cube)
 
-    if geometries.count() != gold.select("h3_index").distinct().count():
+    if geometries.count() != cube.select("h3_index").distinct().count():
         raise ValueError("Nombre de géométries H3 incohérent.")
 
-    gold_serving = gold.join(
+    gold_serving = cube.join(
         geometries,
         on="h3_index",
         how="left",
     )
 
-    top_zones = construire_top_zones(gold, geometries)
-    realtime_metrics = construire_realtime_metrics(gold)
+    top_zones = construire_top_zones(cube, geometries)
+    realtime_metrics = construire_realtime_metrics(cube)
 
     exports = [
         (gold_serving, "gold_cube_serving_staging"),
         (top_zones, "top_zones_staging"),
         (realtime_metrics, "realtime_metrics_staging"),
+        (predictions.join(geometries, on="h3_index", how="left"), "predictions_tti_staging"),
+        (agregats, "cube_trafic_staging"),
     ]
+
+    creer_schema()
 
     for dataframe, table in exports:
         print(f"\nPréparation : {table}")

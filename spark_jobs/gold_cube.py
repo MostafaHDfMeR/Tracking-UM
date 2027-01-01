@@ -8,6 +8,21 @@ from spark_jobs.common.spark_session import get_spark
 
 KEYS = ["h3_index", "window_start"]
 
+# Cube analytique : toutes les combinaisons commune x jour x heure.
+# Les colonnes tous_* valent 1 sur les lignes de total.
+CUBE_SQL = """
+SELECT commune, day_of_week, hour,
+       SUM(n_obs) AS n_obs,
+       SUM(tti_mean * n_obs) / SUM(n_obs) AS tti_mean,
+       MAX(tti_max) AS tti_max,
+       SUM(speed_kmh_mean * n_obs) / SUM(n_obs) AS speed_kmh_mean,
+       CAST(GROUPING(commune) AS INT) AS toutes_communes,
+       CAST(GROUPING(day_of_week) AS INT) AS tous_jours,
+       CAST(GROUPING(hour) AS INT) AS toutes_heures
+FROM gold_cube
+GROUP BY CUBE(commune, day_of_week, hour)
+"""
+
 
 def construire_cube(batch, speed):
     """Fusionne les deux tables sans UNION ALL, batch prioritaire."""
@@ -49,12 +64,13 @@ def construire_cube(batch, speed):
         for column in KEYS
     ]
 
-    # Pour toutes les autres colonnes, batch est prioritaire.
+    # Priorité ligne par ligne : une ligne présente en batch garde toutes ses
+    # valeurs, même vides. Un coalesce colonne par colonne mélangeait les deux.
+    du_batch = F.col("b.h3_index").isNotNull()
     expressions.extend(
-        F.coalesce(
-            F.col(f"b.{column}"),
-            F.col(f"sp.{column}")
-        ).alias(column)
+        F.when(du_batch, F.col(f"b.{column}"))
+        .otherwise(F.col(f"sp.{column}"))
+        .alias(column)
         for column in batch.columns
         if column not in KEYS
     )
@@ -69,9 +85,15 @@ def construire_cube(batch, speed):
     return joined.select(*expressions)
 
 
-def run(spark, gold=s.GOLD):
-    batch = spark.read.format("delta").load(f"{gold}/gold_batch")
-    speed = spark.read.format("delta").load(f"{gold}/gold_speed")
+def cube_trafic(spark, cube):
+    """Agrégations Spark SQL sur le cube Gold."""
+    cube.createOrReplaceTempView("gold_cube")
+    return spark.sql(CUBE_SQL)
+
+
+def run(spark, fmt="delta", gold=s.GOLD):
+    batch = spark.read.format(fmt).load(f"{gold}/gold_batch")
+    speed = spark.read.format(fmt).load(f"{gold}/gold_speed")
 
     cube = construire_cube(batch, speed)
 
@@ -79,10 +101,19 @@ def run(spark, gold=s.GOLD):
 
     (
         cube.write
-        .format("delta")
+        .format(fmt)
         .mode("overwrite")
         .option("overwriteSchema", "true")
         .save(destination)
+    )
+
+    (
+        cube_trafic(spark, spark.read.format(fmt).load(destination))
+        .write
+        .format(fmt)
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .save(f"{gold}/cube_trafic")
     )
 
     return destination

@@ -3,6 +3,8 @@
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
+from config import settings as s
+
 
 OSM_COLUMNS = [
     "cell_area_km2",
@@ -62,8 +64,8 @@ def enrichir_gold(silver, osm_features):
         )
     )
 
-    # Cible : TTI de l'heure suivante, uniquement si elle est
-    # exactement une heure après l'observation courante.
+    # Cible : TTI de la fenêtre suivante, uniquement si elle vient
+    # juste après (un trou dans la série laisse la cible vide).
     next_window = F.lead("window_start", 1).over(w)
     next_tti = F.lead("tti_mean", 1).over(w)
 
@@ -74,7 +76,7 @@ def enrichir_gold(silver, osm_features):
             "tti_next_hour",
             F.when(
                 F.unix_timestamp(next_window)
-                == F.unix_timestamp("window_start") + 3600,
+                == F.unix_timestamp("window_start") + s.WINDOW_MINUTES * 60,
                 next_tti
             )
         )

@@ -514,9 +514,22 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 USER airflow
-COPY requirements.txt /tmp/requirements.txt
+# le lock sert de contraintes : mêmes versions que dans le venv
+COPY requirements.txt requirements.lock.txt /tmp/
 RUN python -m venv /opt/airflow/jobs-venv \
-    && /opt/airflow/jobs-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
+    && /opt/airflow/jobs-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt -c /tmp/requirements.lock.txt
+EOF
+```
+
+`docker/superset/Dockerfile` ajoute le pilote PostgreSQL, absent de l'image officielle :
+```bash
+mkdir -p docker/superset
+cat > docker/superset/Dockerfile << 'EOF'
+FROM apache/superset:4.1.1
+# l'image officielle n'installe pas le pilote PostgreSQL (seulement les images -dev)
+USER root
+RUN pip install --no-cache-dir psycopg2-binary==2.9.6
+USER superset
 EOF
 ```
 
@@ -524,6 +537,8 @@ EOF
 ```bash
 cat > config/postgres/init.sql << 'EOF'
 CREATE DATABASE airflow;
+-- schéma lu par Superset et Grafana (base serving)
+CREATE SCHEMA IF NOT EXISTS analytics;
 EOF
 ```
 
@@ -603,7 +618,7 @@ services:
   mlflow:
     build: ./docker/mlflow
     image: tum-mlflow:local
-    profiles: ["ml", "full"]
+    profiles: ["ml", "bi", "full"]
     ports: ["5000:5000"]
     command: >
       mlflow server --host 0.0.0.0 --port 5000
@@ -641,19 +656,30 @@ services:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WORKER_TIMEOUT: "180"
+
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
       S3_ENDPOINT: http://minio:9000
       KAFKA_BOOTSTRAP: kafka:29092
       MLFLOW_TRACKING_URI: http://mlflow:5000
       POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+      SPARK_DRIVER_MEMORY: 768m
+      SPARK_MASTER: local[1]
+
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./:/opt/project
     mem_limit: 2g
 
   superset:
-    image: apache/superset:4.1.1
+    build: ./docker/superset
+    image: tum-superset:local
     profiles: ["bi", "full"]
     depends_on: [postgres]
     ports: ["8088:8088"]
@@ -919,7 +945,7 @@ Si un `_delta_log` manque, s'arrêter avant les trois commandes `docker` et rede
 
 ### 5.11 Premier démarrage des outils du bloc 3 (BI & Orchestration)
 
-Seulement au bloc 3 (pas encore testé) :
+Seulement au bloc 3 (pas encore testé avec Superset et Grafana) :
 ```bash
 docker compose --profile bi up -d --build
 
@@ -950,7 +976,7 @@ docker stats --no-stream                                           # RAM en dire
 |(toujours)|MinIO|0,3 Go|Toutes|
 |ingestion|Zookeeper, Kafka, Connect|2,5 Go|Toutes|
 |ml|MLflow, Postgres + Spark local|3 Go (driver 2g)|Toutes (driver 1g sur 8 Go)|
-|bi|Postgres, Airflow, Superset, Grafana|4 Go|16 Go de préférence|
+|bi|MLflow, Postgres, Airflow, Superset, Grafana|4,5 Go|16 Go de préférence|
 |full|Tous les services|9 à 10 Go|16 Go uniquement|
 
 ---
@@ -1012,7 +1038,7 @@ print(mlflow.get_tracking_uri())      # http://localhost:5000
 EOF
 ```
 
-Pour Gold : jointure OSM (longueur de voirie par hexagone et par `fclass`, en mètres avec EPSG:32629, arrêts, vitesse par défaut si `maxspeed = 0`), lags et moyenne glissante sur le passé seulement, cible `tti_mean` à t+1. La fonction commune aux deux branches va dans `spark_jobs/common/`.
+La suite (Gold, modèle, restitution) est en 7.3.
 
 ### 7.2 Références à battre
 
@@ -1024,6 +1050,48 @@ Mesurées le 22/12 sur `traffic_batch`, en testant sur le dimanche (2 400 lignes
 |TTI de la même heure la veille|0,303|0,529|
 
 Les logger dans MLflow à côté du `GBTRegressor`. Avec un entraînement du lundi au samedi, le modèle n'a jamais vu de dimanche. Les hyperparamètres se règlent sur une partie de l'entraînement, pas sur le dimanche.
+
+### 7.3 Gold, modèle et restitution
+
+Après 7.1 (Silver batch et speed), avec `docker compose --profile ml up -d` et `pip install -r requirements.lock.txt` à jour :
+
+```bash
+python -m spark_jobs.build_osm_features   # 100 cellules -> s3a://gold/osm_features
+python -m spark_jobs.gold_batch           # 16800 lignes
+python -m spark_jobs.gold_speed           # 16800 lignes
+python -m spark_jobs.gold_cube            # + cube Spark SQL commune x jour x heure
+python -m nbconvert --to notebook --execute notebooks/train_tti.ipynb --output-dir /tmp --output train_tti_execute
+python -m spark_jobs.score_tti            # jeu : train 14100, test 2300, sans_reel 100, hors_train 100
+python -m spark_jobs.export_postgres      # tables *_staging
+python -m spark_jobs.publish_postgres     # tables finales, en une transaction
+```
+
+Le notebook s'ouvre aussi dans VS Code (noyau `.venv`). Le DAG `tracking_um_pipeline` enchaîne ces étapes après `silver_batch`. Il a besoin de `traffic_speed` (rejeu Kafka fait une fois) et des couches OSM dans `data/raw/osm_casa`.
+
+Limites à garder pour le rapport : le speed couvre les mêmes fenêtres que le batch, donc `gold_cube` ne montre que des lignes `batch`. Le gain du modèle sur « TTI actuel » est faible, et le test porte sur un seul dimanche, un jour jamais vu à l'entraînement. La vitesse par défaut prévue en 4.1 n'est pas utilisée.
+
+### 7.4 Point de départ du bloc 3
+
+Tout est dans la base `serving`, schéma `analytics` :
+
+|Table|Contenu|
+|-|-|
+|`gold_cube_serving`|maille x heure, features OSM, contour `h3_geojson`|
+|`predictions_tti`|TTI prévu pour la fenêtre suivante, TTI réel, colonne `jeu`|
+|`top_zones`|10 mailles au TTI moyen le plus haut sur la semaine|
+|`realtime_metrics`|moyennes par fenêtre, sur tout Casablanca (rejeu historique)|
+|`cube_trafic`|agrégats commune x jour x heure, colonnes `toutes_*`/`tous_*` à 1 sur les totaux|
+
+Pour les erreurs du modèle, filtrer `jeu = 'test'`. `n_obs` n'est pas une demande. Superset et Grafana utilisent encore le compte `POSTGRES_USER` : créer un rôle en lecture seule fait partie du bloc 3, avec les comptes MinIO, les tableaux de bord exportés dans le dépôt et la documentation RGPD.
+
+Pour la carte H3 (deck.gl Polygon, type de ligne JSON), Superset attend la liste des coordonnées plutôt que le GeoJSON complet (requête testée, rendu pas encore) :
+
+```sql
+CREATE VIEW analytics.v_h3_map AS
+SELECT h3_index, commune, window_start, tti_mean, n_obs,
+       (h3_geojson::json->'coordinates'->0)::text AS polygone
+FROM analytics.gold_cube_serving;
+```
 
 ---
 
@@ -1065,6 +1133,12 @@ Les logger dans MLflow à côté du `GBTRegressor`. Avec un entraînement du lun
 |`"/wheels": not found` au build MLflow|Ancien Dockerfile du 22/12|`git pull`, puis `docker compose build mlflow`|
 |Build MLflow coupé (`ReadTimeoutError`)|Réseau instable|Télécharger les paquets dans `docker/mlflow/wheels/` (5.6)|
 |Dates décalées d'une heure dans Postgres|JVM à l'heure de Casablanca|Récupérer `spark_session.py`, puis relancer l'export|
+|`PATH_NOT_FOUND ... gold/osm_features`|Features OSM pas construites|`python -m spark_jobs.build_osm_features`|
+|`schema "analytics" does not exist`|Ancien export|`git pull`, relancer `export_postgres`|
+|`column ... of relation ... does not exist` à la publication|Anciennes tables finales d'un autre format|`ALTER TABLE analytics.x RENAME TO x_old;` puis republier|
+|`RESOURCE_DOES_NOT_EXIST` avec `tracking-um-tti`|Notebook jamais exécuté sur ce serveur MLflow|Lancer le notebook (7.3)|
+|`No module named 'nbconvert'` ou `'psycopg2'`|Dépendances pas à jour|`pip install -r requirements.lock.txt`|
+|Superset : `No module named 'psycopg2'`|Image officielle sans pilote|`docker compose --profile bi up -d --build superset`|
 |`No FileSystem for scheme "mlflow-artifacts"` pendant `mlflow.spark.log_model`|Spark tente l'écriture directe avant que MLflow passe par le serveur|Sans effet si le modèle apparaît dans le run|
 |`_delta_log` absent ou `is not a Delta table`|Copie de table incomplète|Reconstruire Silver (7.1) ou redemander l'archive (5.10)|
 
